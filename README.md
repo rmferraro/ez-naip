@@ -64,6 +64,17 @@ Each archive is handled independently:
    requested. The final COG remains JPEG-compressed and preserves the dataset
    mask.
 
+### Why `nearblack`?
+
+The MrSID files published on Box do not define NoData, even though the imagery
+is surrounded by a black collar outside its valid footprint. Simply declaring
+every RGB `(0, 0, 0)` pixel to be NoData would also discard legitimate black
+pixels within the image, such as deep shadows and very dark surfaces.
+`nearblack` instead works inward from the raster edges to identify the
+near-black collar and, with `-setmask`, marks those pixels invalid in a dataset
+mask. This removes the unwanted border during warping and downstream
+mosaicking while preserving black pixels that are part of the actual imagery.
+
 Outputs use the archive basename:
 
 ```text
