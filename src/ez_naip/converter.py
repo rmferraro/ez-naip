@@ -1,0 +1,351 @@
+"""Dockerized MrSID-to-COG conversion for downloaded NAIP archives.
+
+Each archive follows one linear pipeline: extract the MrSID, decode it with
+``klokantech/gdal``, mask its black collar with ``nearblack -setmask``, then
+warp the masked GeoTIFF to a JPEG-compressed COG. The last two steps use a
+modern GDAL image because the MrSID image predates the COG driver.
+"""
+
+from __future__ import annotations
+
+import os
+import platform
+import shutil
+import subprocess
+import time
+import zipfile
+from dataclasses import dataclass
+from pathlib import Path
+
+from .catalog import CcmRecord
+
+DEFAULT_GDAL_IMAGE = os.environ.get("EZNAIP_GDAL_IMAGE", "klokantech/gdal")
+MODERN_GDAL_IMAGE = os.environ.get(
+    "EZNAIP_MODERN_IMAGE",
+    os.environ.get("EZNAIP_COG_IMAGE", "ghcr.io/osgeo/gdal:ubuntu-small-latest"),
+)
+DEFAULT_GDAL_CACHEMAX = int(os.environ.get("EZNAIP_GDAL_CACHEMAX", "4000"))
+DEFAULT_JPEG_QUALITY = 75
+DEFAULT_WARP_MEMORY = int(os.environ.get("EZNAIP_WARP_MEMORY", "2048"))
+
+Timings = list[tuple[str, float]]
+
+
+class ConversionError(Exception):
+    """A Docker or GDAL conversion step failed."""
+
+
+@dataclass(frozen=True)
+class ConversionPaths:
+    """Final and resumable intermediate paths for one archive."""
+
+    archive: Path
+    extract_dir: Path
+    decoded: Path
+    masked: Path
+    output: Path
+
+
+def conversion_paths(record: CcmRecord, output: Path) -> ConversionPaths:
+    src_dir = output.parent / "src"
+    return ConversionPaths(
+        archive=src_dir / record.filename,
+        extract_dir=src_dir / record.basename,
+        decoded=src_dir / f"{record.basename}.decoded.tif",
+        masked=src_dir / f"{record.basename}.nearblack.tif",
+        output=output,
+    )
+
+
+def needs_archive(paths: ConversionPaths) -> bool:
+    """Whether conversion cannot resume from an extracted or TIFF stage."""
+    return (
+        not paths.decoded.exists()
+        and not paths.masked.exists()
+        and _find_sid(paths.extract_dir) is None
+    )
+
+
+def _mrsid_platform_args() -> list[str]:
+    # klokantech/gdal is amd64-only; force emulation on ARM hosts.
+    if platform.machine().lower() not in ("x86_64", "amd64"):
+        return ["--platform", "linux/amd64"]
+    return []
+
+
+def _run(cmd: list[str], what: str) -> str:
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode != 0:
+        tail = (result.stderr or result.stdout or "").strip()[-2000:]
+        raise ConversionError(f"{what} failed (exit {result.returncode}):\n{tail}")
+    return result.stdout or ""
+
+
+def _docker(
+    workdir: Path, image: str, args: list[str], *, mrsid_image: bool = False
+) -> list[str]:
+    # :z relabels the mount for SELinux hosts and is ignored elsewhere.
+    platform_args = _mrsid_platform_args() if mrsid_image else []
+    return [
+        "docker",
+        "run",
+        "--rm",
+        *platform_args,
+        "-v",
+        f"{workdir.resolve()}:/data:z",
+        image,
+        *args,
+    ]
+
+
+def _ensure_image(image: str, platform_args: list[str]) -> None:
+    have = subprocess.run(["docker", "image", "inspect", image], capture_output=True)
+    if have.returncode != 0:
+        _run(["docker", "pull", *platform_args, image], f"docker pull {image}")
+
+
+def preflight(image: str = DEFAULT_GDAL_IMAGE) -> None:
+    """Verify Docker and both GDAL images are available."""
+    if shutil.which("docker") is None:
+        raise ConversionError(
+            "docker not found on PATH. Install Docker, or use --no-convert to "
+            "download without GeoTIFF conversion."
+        )
+    _run(["docker", "info"], "docker info (is the Docker daemon running?)")
+    _ensure_image(image, _mrsid_platform_args())
+    if MODERN_GDAL_IMAGE != image:
+        _ensure_image(MODERN_GDAL_IMAGE, [])
+
+
+def _find_sid(extract_dir: Path) -> Path | None:
+    sids = sorted(extract_dir.rglob("*.[sS][iI][dD]"))
+    return sids[0] if sids else None
+
+
+def extract_sid(zip_path: Path, extract_dir: Path) -> Path:
+    """Extract an archive and return its MrSID path, resuming if extracted."""
+    existing = _find_sid(extract_dir)
+    if existing is not None:
+        return existing
+    extract_dir.parent.mkdir(parents=True, exist_ok=True)
+    part_dir = extract_dir.with_name(f"{extract_dir.name}.part")
+    shutil.rmtree(part_dir, ignore_errors=True)
+    try:
+        with zipfile.ZipFile(zip_path) as archive:
+            archive.extractall(part_dir)
+    except zipfile.BadZipFile as exc:
+        shutil.rmtree(part_dir, ignore_errors=True)
+        raise ConversionError(f"{zip_path.name} is not a valid zip file") from exc
+    except Exception:
+        shutil.rmtree(part_dir, ignore_errors=True)
+        raise
+    sid_path = _find_sid(part_dir)
+    if sid_path is None:
+        shutil.rmtree(part_dir, ignore_errors=True)
+        raise ConversionError(f"No .sid file found inside {zip_path.name}")
+    sid_relative = sid_path.relative_to(part_dir)
+    shutil.rmtree(extract_dir, ignore_errors=True)
+    part_dir.replace(extract_dir)
+    return extract_dir / sid_relative
+
+
+def _container_path(workdir: Path, path: Path) -> str:
+    try:
+        relative = path.resolve().relative_to(workdir.resolve())
+    except ValueError as exc:
+        raise ConversionError(f"{path} is outside the conversion directory") from exc
+    return f"/data/{relative.as_posix()}"
+
+
+def _remove_dataset(path: Path) -> None:
+    for candidate in (
+        path,
+        Path(f"{path}.aux.xml"),
+        Path(f"{path}.msk"),
+        Path(f"{path}.ovr"),
+    ):
+        candidate.unlink(missing_ok=True)
+
+
+def _finish_output(part: Path, output: Path) -> None:
+    part.replace(output)
+    part_aux = Path(f"{part}.aux.xml")
+    if part_aux.exists():
+        part_aux.replace(Path(f"{output}.aux.xml"))
+
+
+def _run_output(cmd: list[str], what: str, part: Path, output: Path) -> float:
+    _remove_dataset(part)
+    started = time.monotonic()
+    try:
+        _run(cmd, what)
+        _finish_output(part, output)
+    except Exception:
+        _remove_dataset(part)
+        raise
+    return time.monotonic() - started
+
+
+def decode_mrsid(
+    record: CcmRecord,
+    paths: ConversionPaths,
+    image: str = DEFAULT_GDAL_IMAGE,
+    cachemax: int = DEFAULT_GDAL_CACHEMAX,
+) -> float:
+    """Decode the archive's MrSID into a lossless intermediate GeoTIFF."""
+    workdir = paths.output.parent
+    paths.decoded.parent.mkdir(parents=True, exist_ok=True)
+    sid_path = extract_sid(paths.archive, paths.extract_dir)
+    part = paths.decoded.with_name(f"{paths.decoded.name}.part")
+    rgb_bands = ["-b", "1", "-b", "2", "-b", "3"] if record.rgb_from_m else []
+    command = [
+        "gdal_translate",
+        "-of",
+        "GTiff",
+        *rgb_bands,
+        "--config",
+        "GDAL_CACHEMAX",
+        str(cachemax),
+        "-co",
+        "TILED=YES",
+        "-co",
+        "BIGTIFF=IF_SAFER",
+        "-co",
+        "COMPRESS=DEFLATE",
+        "-co",
+        "PREDICTOR=2",
+        _container_path(workdir, sid_path),
+        _container_path(workdir, part),
+    ]
+    return _run_output(
+        _docker(workdir, image, command, mrsid_image=True),
+        f"gdal_translate {record.filename}",
+        part,
+        paths.decoded,
+    )
+
+
+def mask_nearblack(
+    paths: ConversionPaths,
+    jpeg_quality: int = DEFAULT_JPEG_QUALITY,
+    cachemax: int = DEFAULT_GDAL_CACHEMAX,
+) -> float:
+    """Mask the black collar and write a JPEG-compressed intermediate."""
+    workdir = paths.output.parent
+    part = paths.masked.with_name(f"{paths.masked.name}.part")
+    command = [
+        "nearblack",
+        "-of",
+        "GTiff",
+        "-o",
+        _container_path(workdir, part),
+        "-setmask",
+        "--config",
+        "GDAL_CACHEMAX",
+        str(cachemax),
+        "--config",
+        "GDAL_TIFF_INTERNAL_MASK",
+        "YES",
+        "-co",
+        "TILED=YES",
+        "-co",
+        "BIGTIFF=IF_SAFER",
+        "-co",
+        "COMPRESS=JPEG",
+        "-co",
+        f"JPEG_QUALITY={jpeg_quality}",
+        _container_path(workdir, paths.decoded),
+    ]
+    return _run_output(
+        _docker(workdir, MODERN_GDAL_IMAGE, command),
+        f"nearblack {paths.output.name}",
+        part,
+        paths.masked,
+    )
+
+
+def warp_cog(
+    paths: ConversionPaths,
+    jpeg_quality: int = DEFAULT_JPEG_QUALITY,
+    t_srs: str | None = None,
+    warp_memory: int = DEFAULT_WARP_MEMORY,
+    cachemax: int = DEFAULT_GDAL_CACHEMAX,
+) -> float:
+    """Create the final JPEG COG, optionally reprojecting it."""
+    workdir = paths.output.parent
+    part = paths.output.with_name(f"{paths.output.name}.part")
+    command = [
+        "gdalwarp",
+        "-overwrite",
+        "-of",
+        "COG",
+        "-wm",
+        str(warp_memory),
+        "--config",
+        "GDAL_CACHEMAX",
+        str(cachemax),
+        "-co",
+        "BIGTIFF=IF_SAFER",
+        "-co",
+        "COMPRESS=JPEG",
+        "-co",
+        f"QUALITY={jpeg_quality}",
+        "-co",
+        "NUM_THREADS=ALL_CPUS",
+    ]
+    if t_srs:
+        command += ["-t_srs", t_srs]
+    command += [
+        _container_path(workdir, paths.masked),
+        _container_path(workdir, part),
+    ]
+    return _run_output(
+        _docker(workdir, MODERN_GDAL_IMAGE, command),
+        f"gdalwarp {paths.output.name}",
+        part,
+        paths.output,
+    )
+
+
+def convert(
+    record: CcmRecord,
+    output: Path,
+    image: str = DEFAULT_GDAL_IMAGE,
+    jpeg_quality: int = DEFAULT_JPEG_QUALITY,
+    t_srs: str | None = None,
+    warp_memory: int = DEFAULT_WARP_MEMORY,
+    cachemax: int = DEFAULT_GDAL_CACHEMAX,
+    keep_zip: bool = False,
+    keep_sid: bool = False,
+    keep_src: bool = False,
+) -> Timings:
+    """Run the resumable decode -> nearblack -> COG pipeline for one record."""
+    paths = conversion_paths(record, output)
+    if paths.output.exists():
+        return []
+    paths.output.parent.mkdir(parents=True, exist_ok=True)
+
+    timings: Timings = []
+    if not paths.masked.exists():
+        if not paths.decoded.exists():
+            timings.append(("decode", decode_mrsid(record, paths, image, cachemax)))
+        timings.append(("nearblack", mask_nearblack(paths, jpeg_quality, cachemax)))
+    timings.append(
+        (
+            "cog",
+            warp_cog(paths, jpeg_quality, t_srs, warp_memory, cachemax),
+        )
+    )
+
+    if not keep_zip:
+        paths.archive.unlink(missing_ok=True)
+    if not keep_sid:
+        shutil.rmtree(paths.extract_dir, ignore_errors=True)
+    if not keep_src:
+        _remove_dataset(paths.decoded)
+        _remove_dataset(paths.masked)
+    try:
+        paths.decoded.parent.rmdir()
+    except OSError:
+        pass
+    return timings

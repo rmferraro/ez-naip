@@ -1,0 +1,216 @@
+"""Docker command construction and resume behavior for the GDAL pipeline."""
+
+import zipfile
+
+import pytest
+
+from ez_naip import converter
+from ez_naip.catalog import CcmRecord
+
+
+def record(rgb_from_m: bool = False) -> CcmRecord:
+    return CcmRecord(
+        state="OH",
+        year=2023,
+        county_fips="39145",
+        product="m",
+        filename="ortho_1-1_hm_s_oh145_2023_1.zip",
+        size_bytes=100,
+        updated=None,
+        box_file_id="1",
+        download_url="https://example.com/1",
+        rgb_from_m=rgb_from_m,
+    )
+
+
+@pytest.fixture
+def output(tmp_path):
+    return tmp_path / "ortho_1-1_hm_s_oh145_2023_1.tif"
+
+
+@pytest.fixture
+def paths(output):
+    result = converter.conversion_paths(record(), output)
+    result.archive.parent.mkdir(parents=True)
+    with zipfile.ZipFile(result.archive, "w") as archive:
+        archive.writestr(f"{record().basename}.sid", b"not a real sid")
+    return result
+
+
+@pytest.fixture
+def run_calls(tmp_path, monkeypatch):
+    """Record commands and create the output that mocked GDAL would write."""
+    calls: list[list[str]] = []
+
+    def fake_run(command, _what):
+        calls.append(command)
+        tool = tool_of(command)
+        if tool == "nearblack":
+            container_output = command[command.index("-o") + 1]
+        else:
+            container_output = command[-1]
+        output_path = tmp_path / container_output.removeprefix("/data/")
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.touch()
+        return ""
+
+    monkeypatch.setattr(converter, "_run", fake_run)
+    return calls
+
+
+def image_of(command: list[str]) -> str:
+    return next(
+        value
+        for value in command
+        if value in (converter.DEFAULT_GDAL_IMAGE, converter.MODERN_GDAL_IMAGE)
+    )
+
+
+def tool_of(command: list[str]) -> str:
+    image = image_of(command)
+    return command[command.index(image) + 1]
+
+
+def test_conversion_paths_are_isolated_under_src(output):
+    paths = converter.conversion_paths(record(), output)
+    assert paths.archive == output.parent / "src" / record().filename
+    assert paths.decoded.name.endswith(".decoded.tif")
+    assert paths.masked.name.endswith(".nearblack.tif")
+    assert paths.output == output
+
+
+def test_decode_uses_mrsid_image_and_lossless_intermediate(paths, run_calls):
+    converter.decode_mrsid(record(), paths)
+
+    assert [tool_of(command) for command in run_calls] == ["gdal_translate"]
+    command = run_calls[0]
+    assert image_of(command) == converter.DEFAULT_GDAL_IMAGE
+    assert command[command.index("-of") + 1] == "GTiff"
+    assert "COMPRESS=DEFLATE" in command
+    assert "PREDICTOR=2" in command
+    assert "-b" not in command
+    assert paths.decoded.exists()
+    assert not list(paths.decoded.parent.glob("*.part"))
+
+
+def test_decode_selects_rgb_bands_for_natural_color_fallback(
+    output, tmp_path, run_calls
+):
+    fallback = record(rgb_from_m=True)
+    paths = converter.conversion_paths(fallback, output)
+    paths.archive.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(paths.archive, "w") as archive:
+        archive.writestr(f"{fallback.basename}.sid", b"sid")
+
+    converter.decode_mrsid(fallback, paths)
+
+    command = run_calls[0]
+    assert command.count("-b") == 3
+    assert [
+        command[index + 1] for index, value in enumerate(command) if value == "-b"
+    ] == [
+        "1",
+        "2",
+        "3",
+    ]
+
+
+def test_nearblack_sets_mask_and_jpeg_compression(paths, run_calls):
+    paths.decoded.touch()
+
+    converter.mask_nearblack(paths, jpeg_quality=60, cachemax=512)
+
+    assert [tool_of(command) for command in run_calls] == ["nearblack"]
+    command = run_calls[0]
+    assert image_of(command) == converter.MODERN_GDAL_IMAGE
+    assert "-setmask" in command
+    assert "COMPRESS=JPEG" in command
+    assert "JPEG_QUALITY=60" in command
+    assert command[command.index("GDAL_CACHEMAX") + 1] == "512"
+    assert command[-1].endswith(paths.decoded.name)
+    assert paths.masked.exists()
+
+
+def test_warp_creates_jpeg_cog_without_reprojection(paths, run_calls):
+    paths.masked.touch()
+
+    converter.warp_cog(paths, jpeg_quality=65, warp_memory=256)
+
+    assert [tool_of(command) for command in run_calls] == ["gdalwarp"]
+    command = run_calls[0]
+    assert image_of(command) == converter.MODERN_GDAL_IMAGE
+    assert command[command.index("-of") + 1] == "COG"
+    assert "COMPRESS=JPEG" in command
+    assert "QUALITY=65" in command
+    assert command[command.index("-wm") + 1] == "256"
+    assert "-t_srs" not in command
+    assert "-cutline" not in command and "-crop_to_cutline" not in command
+    assert "-dstalpha" not in command
+    assert paths.output.exists()
+
+
+def test_warp_optionally_reprojects(paths, run_calls):
+    paths.masked.touch()
+
+    converter.warp_cog(paths, t_srs="EPSG:5070")
+
+    command = run_calls[0]
+    assert command[command.index("-t_srs") + 1] == "EPSG:5070"
+
+
+def test_convert_runs_three_stages_and_cleans_intermediates(output, paths, run_calls):
+    timings = converter.convert(record(), output)
+
+    assert [tool_of(command) for command in run_calls] == [
+        "gdal_translate",
+        "nearblack",
+        "gdalwarp",
+    ]
+    assert [stage for stage, _seconds in timings] == ["decode", "nearblack", "cog"]
+    assert output.exists()
+    assert not paths.archive.exists()
+    assert not paths.extract_dir.exists()
+    assert not paths.decoded.exists()
+    assert not paths.masked.exists()
+    assert not output.with_name(f"{output.name}.part").exists()
+
+
+def test_convert_keep_flags_preserve_sources(output, paths, run_calls):
+    converter.convert(record(), output, keep_zip=True, keep_sid=True, keep_src=True)
+
+    assert paths.archive.exists()
+    assert paths.extract_dir.exists()
+    assert paths.decoded.exists()
+    assert paths.masked.exists()
+
+
+def test_convert_resumes_from_nearblack_output(output, paths, run_calls):
+    paths.archive.unlink()
+    paths.masked.touch()
+
+    timings = converter.convert(record(), output)
+
+    assert [tool_of(command) for command in run_calls] == ["gdalwarp"]
+    assert [stage for stage, _seconds in timings] == ["cog"]
+
+
+def test_extract_sid_resumes_without_archive(paths):
+    sid_path = converter.extract_sid(paths.archive, paths.extract_dir)
+    paths.archive.unlink()
+
+    assert converter.extract_sid(paths.archive, paths.extract_dir) == sid_path
+    assert sid_path.exists()
+    assert not paths.extract_dir.with_name(f"{paths.extract_dir.name}.part").exists()
+
+
+def test_extract_sid_rejects_bad_or_empty_archives(tmp_path):
+    bad = tmp_path / "bad.zip"
+    bad.write_bytes(b"not a zip")
+    with pytest.raises(converter.ConversionError, match="not a valid zip"):
+        converter.extract_sid(bad, tmp_path / "bad")
+
+    empty = tmp_path / "empty.zip"
+    with zipfile.ZipFile(empty, "w"):
+        pass
+    with pytest.raises(converter.ConversionError, match="No .sid"):
+        converter.extract_sid(empty, tmp_path / "empty")
