@@ -11,14 +11,22 @@ Box account, login, API token, or SDK is required.
 pipx install ez-naip   # or: pip install ez-naip
 ```
 
-Conversion requires Docker because the CLI runs every GDAL processing step in
-a container. Docker must be installed and running, and the `docker` command
-and daemon socket must be accessible to the user running `ez-naip`. Run
-`docker info` from the same shell to verify access. The CLI uses
-`klokantech/gdal` for MrSID decoding and
-`ghcr.io/osgeo/gdal:ubuntu-small-latest` for `nearblack`, reprojection, and COG
-creation; images are pulled automatically when missing. Docker is not required
-when using `--no-convert` to download and extract MrSID files only.
+Conversion requires Docker primarily because NAIP source archives use MrSID.
+The MrSID driver is not included in standard recent GDAL builds, and compiling
+a current GDAL release with MrSID support is a difficult, specialized setup.
+Using the prebuilt `klokantech/gdal` image keeps that complexity out of this
+package and provides a predictable MrSID decoder.
+
+Because Docker is already required for decoding, `ez-naip` also runs
+`nearblack`, reprojection, and COG creation in
+`ghcr.io/osgeo/gdal:ubuntu-small-latest`. Keeping every GDAL operation in a
+container avoids host GDAL installation, driver, and version headaches. Images
+are pulled automatically when missing.
+
+Docker must be installed and running, and the `docker` command and daemon
+socket must be accessible to the user running `ez-naip`. Run `docker info` from
+the same shell to verify access. Docker is not required when using
+`--no-convert` to download and extract MrSID files only.
 
 ## Usage
 
