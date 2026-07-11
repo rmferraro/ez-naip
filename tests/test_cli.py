@@ -1,9 +1,13 @@
 from pathlib import Path
+from uuid import uuid4
 
+import pytest
+import typer
 from typer.testing import CliRunner
 
 from ez_naip import cli
 from ez_naip.catalog import CcmRecord
+from ez_naip.storage import OutputStore, StorageError
 
 runner = CliRunner()
 
@@ -36,6 +40,16 @@ def test_download_does_not_expose_removed_legacy_options():
     assert result.exit_code == 0
     for option in ("--compression", "--buffer", "--county-file", "--cog"):
         assert option not in result.stdout
+
+
+def test_download_help_describes_cloud_output_and_scratch_directory():
+    result = runner.invoke(cli.app, ["download", "--help"])
+
+    assert result.exit_code == 0
+    assert "--output" in result.stdout
+    assert "fsspec" in result.stdout
+    assert "cloud URL" in result.stdout
+    assert "--temp-dir" in result.stdout
 
 
 def test_workflow_downloads_to_src_then_converts(tmp_path, monkeypatch):
@@ -79,3 +93,332 @@ def test_workflow_downloads_to_src_then_converts(tmp_path, monkeypatch):
     assert failures == []
     assert downloads == [tmp_path / "2023" / "oh" / "src" / record().filename]
     assert conversions == [tmp_path / "2023" / "oh" / f"{basename}.tif"]
+
+
+def test_cloud_workflow_uploads_final_cog_and_removes_local_copy(
+    tmp_path, monkeypatch
+):
+    store = OutputStore.from_url(f"memory://ez-naip-{uuid4().hex}/naip")
+    downloads: list[Path] = []
+    retention_options: list[tuple[bool, bool, bool]] = []
+
+    def fake_download(_record, destination, on_progress=None):
+        downloads.append(destination)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.touch()
+        return destination
+
+    def fake_convert(_record, output, **options):
+        retention_options.append(
+            (options["keep_zip"], options["keep_sid"], options["keep_src"])
+        )
+        output.write_bytes(b"complete cog")
+        return [("cog", 1.0)]
+
+    monkeypatch.setattr(cli, "download_zip", fake_download)
+    monkeypatch.setattr(cli, "convert", fake_convert)
+
+    failures = cli._run_workflow(
+        {2023: [record()]},
+        state="OH",
+        output_dir=tmp_path,
+        no_convert=False,
+        keep_zip=False,
+        keep_sid=False,
+        keep_src=False,
+        jpeg_quality=75,
+        t_srs=None,
+        warp_memory=256,
+        gdal_image="klokantech/gdal",
+        gdal_cachemax=512,
+        workers=1,
+        convert_workers=1,
+        output_store=store,
+    )
+
+    relative = f"2023/oh/{record().basename}.tif"
+    local_output = tmp_path / relative
+    assert failures == []
+    assert downloads == [
+        tmp_path / "2023" / "oh" / "src" / record().filename
+    ]
+    assert retention_options == [(True, True, True)]
+    assert store.fs.cat(store.path(relative)) == b"complete cog"
+    assert not downloads[0].exists()
+    assert not local_output.exists()
+
+
+def test_cloud_workflow_skips_existing_remote_cog(tmp_path, monkeypatch):
+    store = OutputStore.from_url(f"memory://ez-naip-{uuid4().hex}/naip")
+    relative = f"2023/oh/{record().basename}.tif"
+    store.fs.pipe_file(store.path(relative), b"existing cog")
+
+    def unexpected(*_args, **_kwargs):
+        raise AssertionError("completed remote output should be skipped")
+
+    monkeypatch.setattr(cli, "download_zip", unexpected)
+    monkeypatch.setattr(cli, "convert", unexpected)
+
+    failures = cli._run_workflow(
+        {2023: [record()]},
+        state="OH",
+        output_dir=tmp_path,
+        no_convert=False,
+        keep_zip=False,
+        keep_sid=False,
+        keep_src=False,
+        jpeg_quality=75,
+        t_srs=None,
+        warp_memory=256,
+        gdal_image="klokantech/gdal",
+        gdal_cachemax=512,
+        workers=1,
+        convert_workers=1,
+        output_store=store,
+    )
+
+    assert failures == []
+
+
+def test_cloud_workflow_retries_staged_cog_without_redownloading(
+    tmp_path, monkeypatch
+):
+    store = OutputStore.from_url(f"memory://ez-naip-{uuid4().hex}/naip")
+    relative = f"2023/oh/{record().basename}.tif"
+    local_output = tmp_path / relative
+    local_output.parent.mkdir(parents=True)
+    local_output.write_bytes(b"staged cog")
+    conversions: list[Path] = []
+
+    def unexpected_download(*_args, **_kwargs):
+        raise AssertionError("a completed local COG should not be redownloaded")
+
+    def fake_convert(_record, output, **_options):
+        conversions.append(output)
+        assert output.exists()
+        return []
+
+    monkeypatch.setattr(cli, "download_zip", unexpected_download)
+    monkeypatch.setattr(cli, "convert", fake_convert)
+
+    failures = cli._run_workflow(
+        {2023: [record()]},
+        state="OH",
+        output_dir=tmp_path,
+        no_convert=False,
+        keep_zip=False,
+        keep_sid=False,
+        keep_src=False,
+        jpeg_quality=75,
+        t_srs=None,
+        warp_memory=256,
+        gdal_image="klokantech/gdal",
+        gdal_cachemax=512,
+        workers=1,
+        convert_workers=1,
+        output_store=store,
+    )
+
+    assert failures == []
+    assert conversions == [local_output]
+    assert store.fs.cat(store.path(relative)) == b"staged cog"
+    assert not local_output.exists()
+
+
+def test_cloud_upload_failure_retains_local_cog(tmp_path, monkeypatch):
+    store = OutputStore.from_url(f"memory://ez-naip-{uuid4().hex}/naip")
+
+    def fake_download(_record, destination, on_progress=None):
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.touch()
+        return destination
+
+    def fake_convert(_record, output, **_options):
+        output.write_bytes(b"complete cog")
+        return [("cog", 1.0)]
+
+    def fail_publish(_output, _relative):
+        raise StorageError("cloud unavailable")
+
+    monkeypatch.setattr(cli, "download_zip", fake_download)
+    monkeypatch.setattr(cli, "convert", fake_convert)
+    monkeypatch.setattr(store, "publish", fail_publish)
+
+    failures = cli._run_workflow(
+        {2023: [record()]},
+        state="OH",
+        output_dir=tmp_path,
+        no_convert=False,
+        keep_zip=False,
+        keep_sid=False,
+        keep_src=False,
+        jpeg_quality=75,
+        t_srs=None,
+        warp_memory=256,
+        gdal_image="klokantech/gdal",
+        gdal_cachemax=512,
+        workers=1,
+        convert_workers=1,
+        output_store=store,
+    )
+
+    local_output = tmp_path / "2023" / "oh" / f"{record().basename}.tif"
+    local_archive = tmp_path / "2023" / "oh" / "src" / record().filename
+    assert failures == [(record().filename, "cloud unavailable")]
+    assert local_output.read_bytes() == b"complete cog"
+    assert local_archive.exists()
+
+
+@pytest.mark.parametrize("keep_option", ["zip", "sid", "src"])
+def test_cloud_output_rejects_keep_options(keep_option):
+    store = OutputStore.from_url(f"memory://ez-naip-{uuid4().hex}/naip")
+
+    with pytest.raises(typer.BadParameter, match="cannot be used with cloud output"):
+        cli._validate_output_options(
+            store,
+            no_convert=False,
+            keep_zip=keep_option == "zip",
+            keep_sid=keep_option == "sid",
+            keep_src=keep_option == "src",
+        )
+
+
+def test_cloud_output_rejects_no_convert():
+    store = OutputStore.from_url(f"memory://ez-naip-{uuid4().hex}/naip")
+
+    with pytest.raises(typer.BadParameter, match="requires a local output directory"):
+        cli._validate_output_options(
+            store,
+            no_convert=True,
+            keep_zip=False,
+            keep_sid=False,
+            keep_src=False,
+        )
+
+
+def test_cli_reports_invalid_cloud_option_combination(monkeypatch):
+    def unexpected_resolution(*_args):
+        raise AssertionError("invalid output options should fail before Box access")
+
+    monkeypatch.setattr(cli, "_resolve_records", unexpected_resolution)
+
+    result = runner.invoke(
+        cli.app,
+        [
+            "download",
+            "--state",
+            "OH",
+            "--output",
+            f"memory://ez-naip-{uuid4().hex}/naip",
+            "--keep-src",
+        ],
+    )
+
+    assert result.exit_code == 2
+    assert "--keep-src cannot be used with cloud" in result.stderr
+    assert "only final COGs are uploaded" in result.stderr
+
+
+def test_dry_run_does_not_initialize_output_backend(monkeypatch):
+    monkeypatch.setattr(
+        cli,
+        "_resolve_records",
+        lambda _client, _state, _years, _product: [record()],
+    )
+
+    def unexpected_output(_url):
+        raise AssertionError("dry runs do not access the output backend")
+
+    monkeypatch.setattr(cli.OutputStore, "from_url", unexpected_output)
+
+    result = runner.invoke(
+        cli.app,
+        [
+            "download",
+            "--state",
+            "OH",
+            "--output",
+            "missing-backend://bucket/naip",
+            "--dry-run",
+        ],
+    )
+
+    assert result.exit_code == 0
+    assert "1 matching NAIP dataset" in result.stdout
+    assert "Total download size: 100 B" in result.stdout
+
+
+def test_cli_preserves_local_output_workflow(tmp_path, monkeypatch):
+    captured: dict = {}
+    monkeypatch.setattr(
+        cli,
+        "_resolve_records",
+        lambda _client, _state, _years, _product: [record()],
+    )
+    monkeypatch.setattr(cli, "preflight", lambda _image: None)
+
+    def fake_workflow(_records, **options):
+        captured.update(options)
+        return []
+
+    monkeypatch.setattr(cli, "_run_workflow", fake_workflow)
+
+    result = runner.invoke(
+        cli.app,
+        ["download", "--state", "OH", "--output", str(tmp_path)],
+    )
+
+    assert result.exit_code == 0
+    assert captured["output_dir"] == tmp_path
+    assert captured["output_store"].is_local
+    assert "Done: 1 year(s) of OH" in result.stdout
+
+
+def test_cli_removes_cloud_staging_after_success(tmp_path, monkeypatch):
+    captured: dict = {}
+    destination = f"memory://ez-naip-{uuid4().hex}/naip"
+    monkeypatch.setattr(
+        cli,
+        "_resolve_records",
+        lambda _client, _state, _years, _product: [record()],
+    )
+    monkeypatch.setattr(cli, "preflight", lambda _image: None)
+
+    def fake_workflow(_records, **options):
+        captured.update(options)
+        artifact = options["output_dir"] / "2023" / "oh" / "image.tif"
+        artifact.parent.mkdir(parents=True)
+        artifact.touch()
+        return []
+
+    monkeypatch.setattr(cli, "_run_workflow", fake_workflow)
+
+    result = runner.invoke(
+        cli.app,
+        [
+            "download",
+            "--state",
+            "OH",
+            "--output",
+            destination,
+            "--temp-dir",
+            str(tmp_path),
+        ],
+    )
+
+    assert result.exit_code == 0
+    assert captured["output_store"].is_remote
+    assert not captured["output_dir"].exists()
+    assert "Done: 1 year(s) of OH" in result.stdout
+
+
+def test_successful_cloud_run_removes_private_staging_tree(tmp_path):
+    staging = tmp_path / "ez-naip" / "oh-1234"
+    artifact = staging / "2023" / "oh" / "image.tif"
+    artifact.parent.mkdir(parents=True)
+    artifact.touch()
+
+    cli._remove_staging_tree(staging)
+
+    assert not staging.exists()
+    assert not staging.parent.exists()

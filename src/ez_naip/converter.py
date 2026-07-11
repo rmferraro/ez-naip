@@ -311,6 +311,37 @@ def warp_cog(
     )
 
 
+def cleanup_conversion(
+    paths: ConversionPaths,
+    *,
+    keep_zip: bool = False,
+    keep_sid: bool = False,
+    keep_src: bool = False,
+    remove_output: bool = False,
+) -> None:
+    """Remove selected inputs, intermediates, and optionally the final COG."""
+    if not keep_zip:
+        paths.archive.unlink(missing_ok=True)
+        paths.archive.with_name(f"{paths.archive.name}.part").unlink(missing_ok=True)
+    if not keep_sid:
+        shutil.rmtree(paths.extract_dir, ignore_errors=True)
+        shutil.rmtree(
+            paths.extract_dir.with_name(f"{paths.extract_dir.name}.part"),
+            ignore_errors=True,
+        )
+    if not keep_src:
+        for intermediate in (paths.decoded, paths.masked):
+            _remove_dataset(intermediate)
+            _remove_dataset(intermediate.with_name(f"{intermediate.name}.part"))
+    if remove_output:
+        _remove_dataset(paths.output)
+        _remove_dataset(paths.output.with_name(f"{paths.output.name}.part"))
+    try:
+        paths.decoded.parent.rmdir()
+    except OSError:
+        pass
+
+
 def convert(
     record: CcmRecord,
     output: Path,
@@ -341,15 +372,10 @@ def convert(
         )
     )
 
-    if not keep_zip:
-        paths.archive.unlink(missing_ok=True)
-    if not keep_sid:
-        shutil.rmtree(paths.extract_dir, ignore_errors=True)
-    if not keep_src:
-        _remove_dataset(paths.decoded)
-        _remove_dataset(paths.masked)
-    try:
-        paths.decoded.parent.rmdir()
-    except OSError:
-        pass
+    cleanup_conversion(
+        paths,
+        keep_zip=keep_zip,
+        keep_sid=keep_sid,
+        keep_src=keep_src,
+    )
     return timings

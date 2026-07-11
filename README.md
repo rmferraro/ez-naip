@@ -11,6 +11,20 @@ Box account, login, API token, or SDK is required.
 pipx install ez-naip   # or: pip install ez-naip
 ```
 
+Local output needs no additional storage packages. Install the backend for the
+cloud provider used by `-o`:
+
+```bash
+pip install 'ez-naip[s3]'      # Amazon S3 and S3-compatible storage
+pip install 'ez-naip[gcs]'     # Google Cloud Storage
+pip install 'ez-naip[azure]'   # Azure Blob Storage / Data Lake
+pip install 'ez-naip[cloud]'   # all three backends
+```
+
+Cloud authentication comes from the selected fsspec backend's normal
+environment variables, credential files, profiles, or fsspec configuration.
+Credentials are not accepted as command-line options.
+
 Conversion requires Docker primarily because NAIP source archives use MrSID.
 The MrSID driver is not included in standard recent GDAL builds, and compiling
 a current GDAL release with MrSID support is a difficult, specialized setup.
@@ -45,6 +59,13 @@ ez-naip download --state RI -y 2023 -y 2021 --jpeg-quality 85 -o ./naip
 # Reproject the final COGs
 ez-naip download --state RI -y 2023 --t-srs EPSG:5070 -o ./naip
 
+# Stage conversion locally, then publish final COGs to S3
+ez-naip download --state RI -y 2023 -o s3://my-bucket/naip
+
+# Put cloud staging on a disk with enough scratch space
+ez-naip download --state RI -y 2023 -o gs://my-bucket/naip \
+  --temp-dir /mnt/naip-scratch
+
 # Download and extract MrSID files without Docker
 ez-naip download --state RI -y 2016 --no-convert -o ./naip
 ```
@@ -63,6 +84,9 @@ Each archive is handled independently:
 4. Run `gdalwarp -of COG` on the masked image, adding `-t_srs` only when
    requested. The final COG remains JPEG-compressed and preserves the dataset
    mask.
+5. For cloud output, upload the complete local COG to a unique temporary object,
+   verify its size, promote it to the final object name, and verify it again.
+6. Delete local staging only after the final cloud object is confirmed.
 
 ### Why `nearblack`?
 
@@ -84,10 +108,29 @@ Outputs use the archive basename:
 For example,
 `naip/2023/oh/ortho_1-1_hm_s_oh145_2023_1.tif`.
 
+The same relative layout is used below a cloud prefix. With
+`-o s3://my-bucket/naip`, the example becomes
+`s3://my-bucket/naip/2023/oh/ortho_1-1_hm_s_oh145_2023_1.tif`.
+
 Temporary archives and GeoTIFFs live under the adjacent `src/` directory.
 Successful outputs are skipped on later runs, and an interrupted conversion
 resumes from the latest complete intermediate. Use `--keep-zip`, `--keep-sid`,
 or `--keep-src` to preserve inputs and intermediates.
+
+For cloud destinations, all Box downloads and GDAL stages run in a deterministic
+local staging directory under the system temporary directory. Set `--temp-dir`
+or `EZNAIP_TEMP_DIR` to choose another scratch disk. A completed COG is uploaded
+while its ZIP, SID, and intermediate TIFFs remain available. Only after the
+final cloud object is verified are all of that archive's local files removed,
+before the conversion worker starts another archive. This bounds scratch usage
+by `--convert-workers`. A fully successful run removes its complete staging
+tree. If conversion or upload fails, staging is retained and its path is
+printed; re-running the same destination and dataset selection resumes from the
+latest intermediate or retries an already completed local COG. Different
+dataset selections use isolated staging trees.
+
+Cloud output uploads final COGs only. `--no-convert`, `--keep-zip`, `--keep-sid`,
+and `--keep-src` therefore require a local `-o` destination.
 
 ## Selection and Runtime Notes
 
@@ -96,8 +139,11 @@ or `--keep-src` to preserve inputs and intermediates.
   then color infrared (`c`). With `--product n`, a missing natural-color county
   falls back to the RGB bands of its 4-band archive.
 - `--workers` controls concurrent downloads; `--convert-workers` controls
-  concurrent GDAL pipelines. Cache and warp memory are per conversion worker.
+  concurrent GDAL pipelines and cloud uploads. Cache and warp memory are per
+  conversion worker.
 - Box folder listings are cached for seven days in `~/.cache/ez-naip/`;
   `--refresh` forces a new crawl.
 - `EZNAIP_GDAL_IMAGE`, `EZNAIP_MODERN_IMAGE`, `EZNAIP_GDAL_CACHEMAX`, and
   `EZNAIP_WARP_MEMORY` override the corresponding processing defaults.
+- `EZNAIP_TEMP_DIR` sets the parent directory for cloud staging; `--temp-dir`
+  takes precedence.

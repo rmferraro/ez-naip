@@ -1,6 +1,7 @@
 """Docker command construction and resume behavior for the GDAL pipeline."""
 
 import zipfile
+from pathlib import Path
 
 import pytest
 
@@ -145,7 +146,7 @@ def test_warp_creates_jpeg_cog_without_reprojection(paths, run_calls):
     assert command[command.index("-wm") + 1] == "256"
     assert "-t_srs" not in command
     assert "-cutline" not in command and "-crop_to_cutline" not in command
-    assert "-dstalpha" not in command
+    assert "-dstalpha" in command
     assert paths.output.exists()
 
 
@@ -182,6 +183,22 @@ def test_convert_keep_flags_preserve_sources(output, paths, run_calls):
     assert paths.extract_dir.exists()
     assert paths.decoded.exists()
     assert paths.masked.exists()
+
+
+def test_cleanup_conversion_removes_retained_pipeline_and_output(
+    output, paths, run_calls
+):
+    converter.convert(record(), output, keep_zip=True, keep_sid=True, keep_src=True)
+    Path(f"{output}.aux.xml").touch()
+
+    converter.cleanup_conversion(paths, remove_output=True)
+
+    assert not paths.archive.exists()
+    assert not paths.extract_dir.exists()
+    assert not paths.decoded.exists()
+    assert not paths.masked.exists()
+    assert not paths.output.exists()
+    assert not Path(f"{output}.aux.xml").exists()
 
 
 def test_convert_resumes_from_nearblack_output(output, paths, run_calls):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from enum import Enum
@@ -29,6 +30,7 @@ from .converter import (
     DEFAULT_JPEG_QUALITY,
     DEFAULT_WARP_MEMORY,
     ConversionError,
+    cleanup_conversion,
     convert,
     conversion_paths,
     extract_sid,
@@ -38,6 +40,7 @@ from .converter import (
 from .downloader import download_zip
 from .fips import VALID_STATES
 from .resolver import resolve
+from .storage import OutputStore, StorageError
 
 app = typer.Typer(
     name="ez-naip",
@@ -63,6 +66,50 @@ def _validate_state(state: str) -> str:
             f"Unknown state: {state}. Use a 2-letter USPS abbreviation."
         )
     return state
+
+
+def _validate_output_options(
+    output_store: OutputStore,
+    *,
+    no_convert: bool,
+    keep_zip: bool,
+    keep_sid: bool,
+    keep_src: bool,
+) -> None:
+    """Reject options whose retained files have no remote destination."""
+    if output_store.is_local:
+        return
+    if no_convert:
+        raise typer.BadParameter(
+            "--no-convert requires a local output directory",
+            param_hint="-o/--output-dir",
+        )
+    keep_options = [
+        option
+        for option, enabled in (
+            ("--keep-zip", keep_zip),
+            ("--keep-sid", keep_sid),
+            ("--keep-src", keep_src),
+        )
+        if enabled
+    ]
+    if keep_options:
+        joined = ", ".join(keep_options)
+        raise typer.BadParameter(
+            f"{joined} cannot be used with cloud output; only final COGs "
+            "are uploaded",
+            param_hint="-o/--output-dir",
+        )
+
+
+def _remove_staging_tree(path: Path) -> None:
+    """Remove a completed cloud run's private scratch tree."""
+    if path.exists():
+        shutil.rmtree(path)
+    try:
+        path.parent.rmdir()
+    except OSError:
+        pass
 
 
 def _resolve_records(
@@ -105,8 +152,19 @@ def download(
         help="Product: m, n, or c. Default: best available per year "
         "(4-band, else natural color, else CIR)",
     ),
-    output_dir: Path = typer.Option(
-        Path("naip"), "-o", "--output-dir", help="Root output directory"
+    output_dir: str = typer.Option(
+        "naip",
+        "-o",
+        "--output-dir",
+        "--output",
+        help="Local output directory or fsspec cloud URL",
+    ),
+    temp_dir: Optional[Path] = typer.Option(
+        None,
+        "--temp-dir",
+        envvar="EZNAIP_TEMP_DIR",
+        file_okay=False,
+        help="Local scratch parent for cloud output (env EZNAIP_TEMP_DIR)",
     ),
     keep_zip: bool = typer.Option(False, "--keep-zip", help="Keep downloaded zips"),
     keep_sid: bool = typer.Option(
@@ -176,6 +234,21 @@ def download(
     """
     state = _validate_state(state)
 
+    output_store: OutputStore | None = None
+    if not dry_run:
+        try:
+            output_store = OutputStore.from_url(output_dir)
+        except StorageError as exc:
+            console.print(f"[red]{exc}[/red]")
+            raise typer.Exit(1)
+        _validate_output_options(
+            output_store,
+            no_convert=no_convert,
+            keep_zip=keep_zip,
+            keep_sid=keep_sid,
+            keep_src=keep_src,
+        )
+
     client = BoxClient(refresh=refresh)
     try:
         records = _resolve_records(client, state, year, product)
@@ -200,6 +273,12 @@ def download(
         _print_matches(records, total)
         return
 
+    assert output_store is not None
+    staging_scope = "\n".join(
+        sorted(f"{record.year}/{record.basename}" for record in records)
+    )
+    work_root = output_store.staging_path(temp_dir, state, staging_scope)
+
     console.print(
         f"Matched [bold]{len(records)}[/bold] dataset(s) across "
         f"[bold]{len(records_by_year)}[/bold] year(s), "
@@ -221,27 +300,50 @@ def download(
                 console.print(f"[red]{exc}[/red]")
                 raise typer.Exit(1)
 
-    failures = _run_workflow(
-        records_by_year,
-        state=state,
-        output_dir=output_dir,
-        no_convert=no_convert,
-        keep_zip=keep_zip,
-        keep_sid=keep_sid,
-        keep_src=keep_src,
-        jpeg_quality=jpeg_quality,
-        t_srs=t_srs,
-        warp_memory=warp_memory,
-        gdal_image=gdal_image,
-        gdal_cachemax=gdal_cachemax,
-        workers=workers,
-        convert_workers=convert_workers,
-    )
+    if output_store.is_remote:
+        console.print(f"Using local staging directory [bold]{work_root}[/bold].")
+
+    try:
+        failures = _run_workflow(
+            records_by_year,
+            state=state,
+            output_dir=work_root,
+            no_convert=no_convert,
+            keep_zip=keep_zip,
+            keep_sid=keep_sid,
+            keep_src=keep_src,
+            jpeg_quality=jpeg_quality,
+            t_srs=t_srs,
+            warp_memory=warp_memory,
+            gdal_image=gdal_image,
+            gdal_cachemax=gdal_cachemax,
+            workers=workers,
+            convert_workers=convert_workers,
+            output_store=output_store,
+        )
+    except StorageError as exc:
+        console.print(f"[red]{exc}[/red]")
+        if output_store.is_remote:
+            console.print(f"[yellow]Local staging retained at {work_root}[/yellow]")
+        raise typer.Exit(1)
     if failures:
         console.print(f"[red]{len(failures)} archive(s) failed:[/red]")
         for label, error in failures:
             console.print(f"  [red]{label}[/red]: {error}")
+        if output_store.is_remote:
+            console.print(f"[yellow]Local staging retained at {work_root}[/yellow]")
         raise typer.Exit(1)
+
+    if output_store.is_remote:
+        try:
+            _remove_staging_tree(work_root)
+        except OSError as exc:
+            console.print(
+                f"[red]Outputs were uploaded, but local staging cleanup failed: "
+                f"{exc}[/red]"
+            )
+            console.print(f"[yellow]Local staging remains at {work_root}[/yellow]")
+            raise typer.Exit(1)
     console.print(
         f"[green]Done: {len(records_by_year)} year(s) of {state} in {output_dir}[/green]"
     )
@@ -303,8 +405,12 @@ def _run_workflow(
     gdal_cachemax: int,
     workers: int,
     convert_workers: int,
+    output_store: OutputStore | None = None,
 ) -> list[tuple[str, str]]:
     """Download one year at a time, then convert its archives in parallel."""
+    destination = output_store or OutputStore.from_url(output_dir)
+    if no_convert and destination.is_remote:
+        raise StorageError("--no-convert requires a local output directory")
     progress = Progress(
         TextColumn("{task.description}"),
         BarColumn(),
@@ -344,10 +450,13 @@ def _run_workflow(
             archive.unlink(missing_ok=True)
         return sid_path
 
-    def convert_record(record: CcmRecord, output: Path) -> list[tuple[str, float]]:
-        task = progress.add_task(f"converting {record.filename}", total=None)
+    def convert_record(
+        record: CcmRecord, output: Path, relative: str
+    ) -> list[tuple[str, float]]:
+        action = "uploading" if output.exists() else "converting"
+        task = progress.add_task(f"{action} {record.filename}", total=None)
         try:
-            return convert(
+            timings = convert(
                 record,
                 output,
                 image=gdal_image,
@@ -355,10 +464,17 @@ def _run_workflow(
                 t_srs=t_srs,
                 warp_memory=warp_memory,
                 cachemax=gdal_cachemax,
-                keep_zip=keep_zip,
-                keep_sid=keep_sid,
-                keep_src=keep_src,
+                keep_zip=keep_zip or destination.is_remote,
+                keep_sid=keep_sid or destination.is_remote,
+                keep_src=keep_src or destination.is_remote,
             )
+            if destination.is_remote:
+                progress.update(task, description=f"uploading {output.name}")
+                timings.append(("upload", destination.publish(output, relative)))
+                cleanup_conversion(
+                    conversion_paths(record, output), remove_output=True
+                )
+            return timings
         finally:
             progress.remove_task(task)
 
@@ -390,10 +506,17 @@ def _run_workflow(
                 continue
 
             targets = [
-                (record, workdir / f"{record.basename}.tif") for record in records
+                (
+                    record,
+                    workdir / f"{record.basename}.tif",
+                    f"{selected_year}/{state.lower()}/{record.basename}.tif",
+                )
+                for record in records
             ]
             pending = [
-                (record, output) for record, output in targets if not output.exists()
+                (record, output, relative)
+                for record, output, relative in targets
+                if not destination.exists(relative)
             ]
             if not pending:
                 progress.log(
@@ -406,25 +529,28 @@ def _run_workflow(
                 f"[bold]{selected_year}/{state}[/bold]: {len(pending)} of "
                 f"{len(targets)} COG(s) to produce"
             )
-            ready: list[tuple[CcmRecord, Path]] = []
+            ready: list[tuple[CcmRecord, Path, str]] = []
             with ThreadPoolExecutor(
                 max_workers=workers, thread_name_prefix="download"
             ) as pool:
                 downloads = {}
-                for record, output in pending:
+                for record, output, relative in pending:
                     paths = conversion_paths(record, output)
-                    if needs_archive(paths):
+                    if output.exists():
+                        ready.append((record, output, relative))
+                    elif needs_archive(paths):
                         downloads[pool.submit(fetch, record, paths.archive)] = (
                             record,
                             output,
+                            relative,
                         )
                     else:
-                        ready.append((record, output))
+                        ready.append((record, output, relative))
                 for future in as_completed(downloads):
-                    record, output = downloads[future]
+                    record, output, relative = downloads[future]
                     try:
                         future.result()
-                        ready.append((record, output))
+                        ready.append((record, output, relative))
                     except Exception as exc:
                         fail(record.filename, exc)
 
@@ -432,15 +558,24 @@ def _run_workflow(
                 max_workers=convert_workers, thread_name_prefix="convert"
             ) as pool:
                 conversions = {
-                    pool.submit(convert_record, record, output): (record, output)
-                    for record, output in ready
+                    pool.submit(convert_record, record, output, relative): (
+                        record,
+                        output,
+                        relative,
+                    )
+                    for record, output, relative in ready
                 }
                 for future in as_completed(conversions):
-                    record, output = conversions[future]
+                    record, output, relative = conversions[future]
                     try:
                         timings = future.result()
+                        label = (
+                            destination.display_path(relative)
+                            if destination.is_remote
+                            else output.name
+                        )
                         progress.log(
-                            f"[green]done[/green] {output.name}{_timings_note(timings)}"
+                            f"[green]done[/green] {label}{_timings_note(timings)}"
                         )
                     except Exception as exc:
                         fail(record.filename, exc)
