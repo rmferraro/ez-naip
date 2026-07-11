@@ -12,6 +12,20 @@ from ez_naip.storage import OutputStore, StorageError
 runner = CliRunner()
 
 
+@pytest.fixture
+def dashboards(monkeypatch):
+    created = []
+    dashboard_class = cli.WorkflowDashboard
+
+    def capture_dashboard(*args, **kwargs):
+        dashboard = dashboard_class(*args, **kwargs)
+        created.append(dashboard)
+        return dashboard
+
+    monkeypatch.setattr(cli, "WorkflowDashboard", capture_dashboard)
+    return created
+
+
 def record() -> CcmRecord:
     return CcmRecord(
         state="OH",
@@ -24,6 +38,10 @@ def record() -> CcmRecord:
         box_file_id="1",
         download_url="https://example.com/1",
     )
+
+
+def _record_key() -> str:
+    return f"{record().year}/{record().basename}"
 
 
 def test_root_exposes_only_download_command():
@@ -52,7 +70,9 @@ def test_download_help_describes_cloud_output_and_scratch_directory():
     assert "--temp-dir" in result.stdout
 
 
-def test_workflow_downloads_to_src_then_converts(tmp_path, monkeypatch):
+def test_workflow_downloads_to_src_then_converts(
+    tmp_path, monkeypatch, dashboards
+):
     downloads: list[Path] = []
     conversions: list[Path] = []
 
@@ -93,10 +113,59 @@ def test_workflow_downloads_to_src_then_converts(tmp_path, monkeypatch):
     assert failures == []
     assert downloads == [tmp_path / "2023" / "oh" / "src" / record().filename]
     assert conversions == [tmp_path / "2023" / "oh" / f"{basename}.tif"]
+    assert dashboards[0].completed_steps == dashboards[0].total_steps == 4
+    assert dashboards[0].stage_state(_record_key(), "download") == "complete"
+    assert dashboards[0].stage_state(_record_key(), "decode") == "complete"
+    assert dashboards[0].stage_state(_record_key(), "nearblack") == "complete"
+    assert dashboards[0].stage_state(_record_key(), "cog") == "complete"
+
+
+def test_download_only_dashboard_tracks_download_and_extract(
+    tmp_path, monkeypatch, dashboards
+):
+    downloads: list[Path] = []
+
+    def fake_download(_record, destination, on_progress=None):
+        downloads.append(destination)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.touch()
+        return destination
+
+    def fake_extract(_archive, extract_dir):
+        extract_dir.mkdir(parents=True)
+        sid = extract_dir / f"{record().basename}.sid"
+        sid.touch()
+        return sid
+
+    monkeypatch.setattr(cli, "download_zip", fake_download)
+    monkeypatch.setattr(cli, "extract_sid", fake_extract)
+
+    failures = cli._run_workflow(
+        {2023: [record()]},
+        state="OH",
+        output_dir=tmp_path,
+        no_convert=True,
+        keep_zip=False,
+        keep_sid=False,
+        keep_src=False,
+        jpeg_quality=75,
+        t_srs=None,
+        warp_memory=256,
+        gdal_image="klokantech/gdal",
+        gdal_cachemax=512,
+        workers=1,
+        convert_workers=1,
+    )
+
+    assert failures == []
+    assert downloads == [tmp_path / "2023" / "oh" / record().filename]
+    assert dashboards[0].completed_steps == dashboards[0].total_steps == 2
+    assert dashboards[0].stage_state(_record_key(), "download") == "complete"
+    assert dashboards[0].stage_state(_record_key(), "extract") == "complete"
 
 
 def test_cloud_workflow_uploads_final_cog_and_removes_local_copy(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, dashboards
 ):
     store = OutputStore.from_url(f"memory://ez-naip-{uuid4().hex}/naip")
     downloads: list[Path] = []
@@ -146,9 +215,13 @@ def test_cloud_workflow_uploads_final_cog_and_removes_local_copy(
     assert store.fs.cat(store.path(relative)) == b"complete cog"
     assert not downloads[0].exists()
     assert not local_output.exists()
+    assert dashboards[0].completed_steps == dashboards[0].total_steps == 5
+    assert dashboards[0].stage_state(_record_key(), "upload") == "complete"
 
 
-def test_cloud_workflow_skips_existing_remote_cog(tmp_path, monkeypatch):
+def test_cloud_workflow_skips_existing_remote_cog(
+    tmp_path, monkeypatch, dashboards
+):
     store = OutputStore.from_url(f"memory://ez-naip-{uuid4().hex}/naip")
     relative = f"2023/oh/{record().basename}.tif"
     store.fs.pipe_file(store.path(relative), b"existing cog")
@@ -178,10 +251,13 @@ def test_cloud_workflow_skips_existing_remote_cog(tmp_path, monkeypatch):
     )
 
     assert failures == []
+    assert dashboards[0].completed_steps == dashboards[0].total_steps == 5
+    for stage in ("download", "decode", "nearblack", "cog", "upload"):
+        assert dashboards[0].stage_state(_record_key(), stage) == "skipped"
 
 
 def test_cloud_workflow_retries_staged_cog_without_redownloading(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, dashboards
 ):
     store = OutputStore.from_url(f"memory://ez-naip-{uuid4().hex}/naip")
     relative = f"2023/oh/{record().basename}.tif"
@@ -223,9 +299,14 @@ def test_cloud_workflow_retries_staged_cog_without_redownloading(
     assert conversions == [local_output]
     assert store.fs.cat(store.path(relative)) == b"staged cog"
     assert not local_output.exists()
+    assert dashboards[0].completed_steps == dashboards[0].total_steps == 5
+    assert dashboards[0].stage_state(_record_key(), "download") == "skipped"
+    assert dashboards[0].stage_state(_record_key(), "upload") == "complete"
 
 
-def test_cloud_upload_failure_retains_local_cog(tmp_path, monkeypatch):
+def test_cloud_upload_failure_retains_local_cog(
+    tmp_path, monkeypatch, dashboards
+):
     store = OutputStore.from_url(f"memory://ez-naip-{uuid4().hex}/naip")
 
     def fake_download(_record, destination, on_progress=None):
@@ -267,6 +348,9 @@ def test_cloud_upload_failure_retains_local_cog(tmp_path, monkeypatch):
     assert failures == [(record().filename, "cloud unavailable")]
     assert local_output.read_bytes() == b"complete cog"
     assert local_archive.exists()
+    assert dashboards[0].completed_steps == 4
+    assert dashboards[0].total_steps == 5
+    assert dashboards[0].stage_state(_record_key(), "upload") == "failed"
 
 
 @pytest.mark.parametrize("keep_option", ["zip", "sid", "src"])

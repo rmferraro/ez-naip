@@ -88,6 +88,17 @@ Each archive is handled independently:
    verify its size, promote it to the final object name, and verify it again.
 6. Delete local staging only after the final cloud object is confirmed.
 
+While the workflow runs, a live table shows one row per archive. Local
+conversion rows contain `Download`, `MrSID conversion`, `Nearblack`, and `Warp`
+columns; cloud destinations add `Upload`. An animated indicator marks the active
+stage, completed stages show their runtime, and cached or resumed stages are
+identified without inventing a runtime. A checked row is completely finished,
+while a failed row is marked in red. The progress bar below the table advances
+once per completed or resumed stage, for a total of files multiplied by stages.
+Interactive terminals use a resize-aware alternate screen while work is active,
+then print the final table back to normal terminal history. With `--no-convert`,
+the table contains `Download` and `Extract` instead.
+
 ### Why `nearblack`?
 
 The MrSID files published on Box do not define NoData, even though the imagery

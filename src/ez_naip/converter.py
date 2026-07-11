@@ -16,6 +16,7 @@ import time
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable, Literal
 
 from .catalog import CcmRecord
 
@@ -29,6 +30,8 @@ DEFAULT_JPEG_QUALITY = 75
 DEFAULT_WARP_MEMORY = int(os.environ.get("EZNAIP_WARP_MEMORY", "2048"))
 
 Timings = list[tuple[str, float]]
+StageEvent = Literal["started", "completed", "skipped"]
+StageCallback = Callable[[str, StageEvent, float | None], None]
 
 
 class ConversionError(Exception):
@@ -342,6 +345,16 @@ def cleanup_conversion(
         pass
 
 
+def _report_stage(
+    callback: StageCallback | None,
+    stage: str,
+    event: StageEvent,
+    seconds: float | None = None,
+) -> None:
+    if callback is not None:
+        callback(stage, event, seconds)
+
+
 def convert(
     record: CcmRecord,
     output: Path,
@@ -353,24 +366,37 @@ def convert(
     keep_zip: bool = False,
     keep_sid: bool = False,
     keep_src: bool = False,
+    on_stage: StageCallback | None = None,
 ) -> Timings:
     """Run the resumable decode -> nearblack -> COG pipeline for one record."""
     paths = conversion_paths(record, output)
     if paths.output.exists():
+        for stage in ("decode", "nearblack", "cog"):
+            _report_stage(on_stage, stage, "skipped")
         return []
     paths.output.parent.mkdir(parents=True, exist_ok=True)
 
     timings: Timings = []
-    if not paths.masked.exists():
-        if not paths.decoded.exists():
-            timings.append(("decode", decode_mrsid(record, paths, image, cachemax)))
-        timings.append(("nearblack", mask_nearblack(paths, jpeg_quality, cachemax)))
-    timings.append(
-        (
-            "cog",
-            warp_cog(paths, jpeg_quality, t_srs, warp_memory, cachemax),
-        )
-    )
+    if paths.masked.exists():
+        _report_stage(on_stage, "decode", "skipped")
+        _report_stage(on_stage, "nearblack", "skipped")
+    else:
+        if paths.decoded.exists():
+            _report_stage(on_stage, "decode", "skipped")
+        else:
+            _report_stage(on_stage, "decode", "started")
+            seconds = decode_mrsid(record, paths, image, cachemax)
+            timings.append(("decode", seconds))
+            _report_stage(on_stage, "decode", "completed", seconds)
+
+        _report_stage(on_stage, "nearblack", "started")
+        seconds = mask_nearblack(paths, jpeg_quality, cachemax)
+        timings.append(("nearblack", seconds))
+        _report_stage(on_stage, "nearblack", "completed", seconds)
+
+    _report_stage(on_stage, "cog", "started")
+    seconds = warp_cog(paths, jpeg_quality, t_srs, warp_memory, cachemax)
+    timings.append(("cog", seconds))
 
     cleanup_conversion(
         paths,
@@ -378,4 +404,5 @@ def convert(
         keep_sid=keep_sid,
         keep_src=keep_src,
     )
+    _report_stage(on_stage, "cog", "completed", seconds)
     return timings

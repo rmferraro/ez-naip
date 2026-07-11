@@ -160,7 +160,15 @@ def test_warp_optionally_reprojects(paths, run_calls):
 
 
 def test_convert_runs_three_stages_and_cleans_intermediates(output, paths, run_calls):
-    timings = converter.convert(record(), output)
+    events: list[tuple[str, str, float | None]] = []
+
+    timings = converter.convert(
+        record(),
+        output,
+        on_stage=lambda stage, event, seconds: events.append(
+            (stage, event, seconds)
+        ),
+    )
 
     assert [tool_of(command) for command in run_calls] == [
         "gdal_translate",
@@ -174,6 +182,19 @@ def test_convert_runs_three_stages_and_cleans_intermediates(output, paths, run_c
     assert not paths.decoded.exists()
     assert not paths.masked.exists()
     assert not output.with_name(f"{output.name}.part").exists()
+    assert [(stage, event) for stage, event, _seconds in events] == [
+        ("decode", "started"),
+        ("decode", "completed"),
+        ("nearblack", "started"),
+        ("nearblack", "completed"),
+        ("cog", "started"),
+        ("cog", "completed"),
+    ]
+    assert all(
+        seconds is not None
+        for _stage, event, seconds in events
+        if event == "completed"
+    )
 
 
 def test_convert_keep_flags_preserve_sources(output, paths, run_calls):
@@ -204,11 +225,40 @@ def test_cleanup_conversion_removes_retained_pipeline_and_output(
 def test_convert_resumes_from_nearblack_output(output, paths, run_calls):
     paths.archive.unlink()
     paths.masked.touch()
+    events: list[tuple[str, str]] = []
 
-    timings = converter.convert(record(), output)
+    timings = converter.convert(
+        record(),
+        output,
+        on_stage=lambda stage, event, _seconds: events.append((stage, event)),
+    )
 
     assert [tool_of(command) for command in run_calls] == ["gdalwarp"]
     assert [stage for stage, _seconds in timings] == ["cog"]
+    assert events == [
+        ("decode", "skipped"),
+        ("nearblack", "skipped"),
+        ("cog", "started"),
+        ("cog", "completed"),
+    ]
+
+
+def test_convert_reports_all_stages_skipped_for_existing_output(output):
+    output.touch()
+    events: list[tuple[str, str]] = []
+
+    timings = converter.convert(
+        record(),
+        output,
+        on_stage=lambda stage, event, _seconds: events.append((stage, event)),
+    )
+
+    assert timings == []
+    assert events == [
+        ("decode", "skipped"),
+        ("nearblack", "skipped"),
+        ("cog", "skipped"),
+    ]
 
 
 def test_extract_sid_resumes_without_archive(paths):

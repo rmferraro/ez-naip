@@ -7,18 +7,12 @@ import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from enum import Enum
 from pathlib import Path
+from time import monotonic
 from typing import Optional
 
 import typer
 from rich.console import Console
-from rich.progress import (
-    BarColumn,
-    DownloadColumn,
-    Progress,
-    SpinnerColumn,
-    TextColumn,
-    TransferSpeedColumn,
-)
+from rich.progress import Progress, SpinnerColumn, TextColumn
 from rich.table import Table
 
 from . import __version__
@@ -30,12 +24,19 @@ from .converter import (
     DEFAULT_JPEG_QUALITY,
     DEFAULT_WARP_MEMORY,
     ConversionError,
+    StageEvent,
     cleanup_conversion,
     convert,
     conversion_paths,
     extract_sid,
     needs_archive,
     preflight,
+)
+from .dashboard import (
+    CONVERSION_STAGES,
+    DOWNLOAD_ONLY_STAGES,
+    UPLOAD_STAGE,
+    WorkflowDashboard,
 )
 from .downloader import download_zip
 from .fips import VALID_STATES
@@ -374,20 +375,23 @@ def _print_matches(records: list[CcmRecord], total: int) -> None:
     console.print(f"Total download size: [bold]{human_size(total)}[/bold]")
 
 
-def _fmt_duration(seconds: float) -> str:
-    if seconds >= 60:
-        minutes, remainder = divmod(int(seconds), 60)
-        return f"{minutes}m{remainder:02d}s"
-    return f"{seconds:.0f}s"
+def _record_key(record: CcmRecord) -> str:
+    return f"{record.year}/{record.basename}"
 
 
-def _timings_note(timings: list[tuple[str, float]]) -> str:
-    if not timings:
-        return ""
-    stages = ", ".join(
-        f"{stage} {_fmt_duration(seconds)}" for stage, seconds in timings
-    )
-    return f" [dim]({stages})[/dim]"
+def _workflow_records(
+    records_by_year: dict[int, list[CcmRecord]],
+) -> dict[int, list[CcmRecord]]:
+    """Deduplicate records per year while preserving their selected order."""
+    return {
+        selected_year: list(
+            {
+                record.basename: record
+                for record in records_by_year[selected_year]
+            }.values()
+        )
+        for selected_year in sorted(records_by_year)
+    }
 
 
 def _run_workflow(
@@ -411,82 +415,128 @@ def _run_workflow(
     destination = output_store or OutputStore.from_url(output_dir)
     if no_convert and destination.is_remote:
         raise StorageError("--no-convert requires a local output directory")
-    progress = Progress(
-        TextColumn("{task.description}"),
-        BarColumn(),
-        DownloadColumn(),
-        TransferSpeedColumn(),
+
+    records_for_year = _workflow_records(records_by_year)
+    stages = DOWNLOAD_ONLY_STAGES if no_convert else CONVERSION_STAGES
+    if destination.is_remote:
+        stages += (UPLOAD_STAGE,)
+    dashboard = WorkflowDashboard(
+        [
+            (_record_key(record), record.filename)
+            for records in records_for_year.values()
+            for record in records
+        ],
+        stages,
         console=console,
     )
     failures: list[tuple[str, str]] = []
 
-    def fail(label: str, exc: BaseException) -> None:
-        failures.append((label, str(exc)))
-        progress.log(f"[red]FAILED {label}: {exc}[/red]")
+    def fail(record: CcmRecord, exc: BaseException, stage: str | None = None) -> None:
+        failures.append((record.filename, str(exc)))
+        dashboard.fail_file(_record_key(record), stage)
 
-    def fetch(record: CcmRecord, destination: Path) -> Path:
-        task = progress.add_task(
-            f"downloading {record.filename}", total=record.size_bytes
-        )
+    def fetch(record: CcmRecord, archive_path: Path) -> Path:
+        row_key = _record_key(record)
+        if archive_path.exists():
+            dashboard.skip_stage(row_key, "download", "cached")
+            return archive_path
+
+        dashboard.start_stage(row_key, "download")
+        started = monotonic()
         try:
-            return download_zip(
-                record,
-                destination,
-                on_progress=lambda done, total: progress.update(
-                    task, completed=done, total=total or record.size_bytes
-                ),
-            )
-        finally:
-            progress.remove_task(task)
+            downloaded = download_zip(record, archive_path)
+        except Exception:
+            dashboard.fail_file(row_key, "download")
+            raise
+        dashboard.complete_stage(row_key, "download", monotonic() - started)
+        return downloaded
 
     def download_only(record: CcmRecord, workdir: Path) -> Path:
+        row_key = _record_key(record)
         extract_dir = workdir / record.basename
         existing = sorted(extract_dir.rglob("*.[sS][iI][dD]"))
         if existing:
+            dashboard.skip_stage(row_key, "download", "resume")
+            dashboard.skip_stage(row_key, "extract", "resume")
             return existing[0]
+
         archive = fetch(record, workdir / record.filename)
-        sid_path = extract_sid(archive, extract_dir)
+        dashboard.start_stage(row_key, "extract")
+        started = monotonic()
+        try:
+            sid_path = extract_sid(archive, extract_dir)
+        except Exception:
+            dashboard.fail_file(row_key, "extract")
+            raise
+        extract_seconds = monotonic() - started
         if not keep_zip:
             archive.unlink(missing_ok=True)
+        dashboard.complete_stage(row_key, "extract", extract_seconds)
         return sid_path
+
+    def conversion_event(
+        row_key: str,
+        stage: str,
+        event: StageEvent,
+        seconds: float | None,
+    ) -> None:
+        if event == "started":
+            dashboard.start_stage(row_key, stage)
+        elif event == "completed":
+            dashboard.complete_stage(row_key, stage, seconds or 0.0)
+        else:
+            dashboard.skip_stage(row_key, stage, "resume")
+
+    def reconcile_conversion(
+        row_key: str, timings: list[tuple[str, float]]
+    ) -> None:
+        measured = dict(timings)
+        for stage in ("decode", "nearblack", "cog"):
+            if dashboard.stage_state(row_key, stage) in {"complete", "skipped"}:
+                continue
+            if stage in measured:
+                dashboard.complete_stage(row_key, stage, measured[stage])
+            else:
+                dashboard.skip_stage(row_key, stage, "resume")
 
     def convert_record(
         record: CcmRecord, output: Path, relative: str
     ) -> list[tuple[str, float]]:
-        action = "uploading" if output.exists() else "converting"
-        task = progress.add_task(f"{action} {record.filename}", total=None)
-        try:
-            timings = convert(
-                record,
-                output,
-                image=gdal_image,
-                jpeg_quality=jpeg_quality,
-                t_srs=t_srs,
-                warp_memory=warp_memory,
-                cachemax=gdal_cachemax,
-                keep_zip=keep_zip or destination.is_remote,
-                keep_sid=keep_sid or destination.is_remote,
-                keep_src=keep_src or destination.is_remote,
-            )
-            if destination.is_remote:
-                progress.update(task, description=f"uploading {output.name}")
-                timings.append(("upload", destination.publish(output, relative)))
+        row_key = _record_key(record)
+        timings = convert(
+            record,
+            output,
+            image=gdal_image,
+            jpeg_quality=jpeg_quality,
+            t_srs=t_srs,
+            warp_memory=warp_memory,
+            cachemax=gdal_cachemax,
+            keep_zip=keep_zip or destination.is_remote,
+            keep_sid=keep_sid or destination.is_remote,
+            keep_src=keep_src or destination.is_remote,
+            on_stage=lambda stage, event, seconds: conversion_event(
+                row_key, stage, event, seconds
+            ),
+        )
+        reconcile_conversion(row_key, timings)
+        if destination.is_remote:
+            dashboard.start_stage(row_key, "upload")
+            try:
+                upload_seconds = destination.publish(output, relative)
                 cleanup_conversion(
                     conversion_paths(record, output), remove_output=True
                 )
-            return timings
-        finally:
-            progress.remove_task(task)
+            except Exception:
+                dashboard.fail_file(row_key, "upload")
+                raise
+            timings.append(("upload", upload_seconds))
+            dashboard.complete_stage(row_key, "upload", upload_seconds)
+        return timings
 
-    with progress:
-        for selected_year in sorted(records_by_year):
+    with dashboard:
+        for selected_year, records in records_for_year.items():
             workdir = output_dir / str(selected_year) / state.lower()
             workdir.mkdir(parents=True, exist_ok=True)
-            records = list(
-                {
-                    record.basename: record for record in records_by_year[selected_year]
-                }.values()
-            )
 
             if no_convert:
                 with ThreadPoolExecutor(
@@ -499,10 +549,9 @@ def _run_workflow(
                     for future in as_completed(futures):
                         record = futures[future]
                         try:
-                            sid_path = future.result()
-                            progress.log(f"[green]have[/green] {sid_path.name}")
+                            future.result()
                         except Exception as exc:
-                            fail(record.filename, exc)
+                            fail(record, exc)
                 continue
 
             targets = [
@@ -513,22 +562,13 @@ def _run_workflow(
                 )
                 for record in records
             ]
-            pending = [
-                (record, output, relative)
-                for record, output, relative in targets
-                if not destination.exists(relative)
-            ]
-            if not pending:
-                progress.log(
-                    f"[green]have[/green] {selected_year}/{state}: all "
-                    f"{len(targets)} COG(s) already present"
-                )
-                continue
+            pending: list[tuple[CcmRecord, Path, str]] = []
+            for record, output, relative in targets:
+                if destination.exists(relative):
+                    dashboard.skip_file(_record_key(record), "cached")
+                else:
+                    pending.append((record, output, relative))
 
-            progress.log(
-                f"[bold]{selected_year}/{state}[/bold]: {len(pending)} of "
-                f"{len(targets)} COG(s) to produce"
-            )
             ready: list[tuple[CcmRecord, Path, str]] = []
             with ThreadPoolExecutor(
                 max_workers=workers, thread_name_prefix="download"
@@ -537,6 +577,9 @@ def _run_workflow(
                 for record, output, relative in pending:
                     paths = conversion_paths(record, output)
                     if output.exists():
+                        dashboard.skip_stage(
+                            _record_key(record), "download", "resume"
+                        )
                         ready.append((record, output, relative))
                     elif needs_archive(paths):
                         downloads[pool.submit(fetch, record, paths.archive)] = (
@@ -545,6 +588,9 @@ def _run_workflow(
                             relative,
                         )
                     else:
+                        dashboard.skip_stage(
+                            _record_key(record), "download", "resume"
+                        )
                         ready.append((record, output, relative))
                 for future in as_completed(downloads):
                     record, output, relative = downloads[future]
@@ -552,7 +598,7 @@ def _run_workflow(
                         future.result()
                         ready.append((record, output, relative))
                     except Exception as exc:
-                        fail(record.filename, exc)
+                        fail(record, exc, "download")
 
             with ThreadPoolExecutor(
                 max_workers=convert_workers, thread_name_prefix="convert"
@@ -566,19 +612,11 @@ def _run_workflow(
                     for record, output, relative in ready
                 }
                 for future in as_completed(conversions):
-                    record, output, relative = conversions[future]
+                    record, _output, _relative = conversions[future]
                     try:
-                        timings = future.result()
-                        label = (
-                            destination.display_path(relative)
-                            if destination.is_remote
-                            else output.name
-                        )
-                        progress.log(
-                            f"[green]done[/green] {label}{_timings_note(timings)}"
-                        )
+                        future.result()
                     except Exception as exc:
-                        fail(record.filename, exc)
+                        fail(record, exc)
     return failures
 
 
