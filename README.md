@@ -42,6 +42,14 @@ socket must be accessible to the user running `ez-naip`. Run `docker info` from
 the same shell to verify access. Docker is not required when using
 `--no-convert` to download and extract MrSID files only.
 
+Each container is started with `--rm` and a label unique to the current
+`ez-naip` invocation. On an unsuccessful exit, including Ctrl-C, SIGTERM,
+SIGHUP, or an unexpected exception, `ez-naip` force-removes only containers
+with that invocation's label before waiting for conversion workers to unwind.
+Successful containers continue to remove themselves normally. Like any process
+cleanup handler, this cannot run after SIGKILL, a host crash, or loss of the
+Docker daemon.
+
 ## Usage
 
 `download` is the only command and processes one state per run:

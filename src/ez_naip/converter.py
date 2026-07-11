@@ -17,7 +17,9 @@ import time
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
+from threading import RLock
 from typing import Callable, Literal
+from uuid import uuid4
 
 from .catalog import CcmRecord
 
@@ -29,6 +31,7 @@ MODERN_GDAL_IMAGE = os.environ.get(
 DEFAULT_GDAL_CACHEMAX = int(os.environ.get("EZNAIP_GDAL_CACHEMAX", "4000"))
 DEFAULT_JPEG_QUALITY = 75
 DEFAULT_WARP_MEMORY = int(os.environ.get("EZNAIP_WARP_MEMORY", "2048"))
+DOCKER_RUN_LABEL = "org.eznaip.run_id"
 
 Timings = list[tuple[str, float]]
 StageEvent = Literal["started", "completed", "skipped"]
@@ -50,6 +53,174 @@ class ConversionError(Exception):
         self.command = tuple(command) if command is not None else None
         self.stdout = stdout
         self.stderr = stderr
+
+
+def _process_error(
+    cmd: list[str],
+    what: str,
+    returncode: int,
+    stdout: str,
+    stderr: str,
+) -> ConversionError:
+    tail = (stderr or stdout).strip()[-2000:]
+    return ConversionError(
+        f"{what} failed (exit {returncode}):\n{tail}",
+        command=cmd,
+        stdout=stdout,
+        stderr=stderr,
+    )
+
+
+class DockerRun:
+    """Label, track, and terminate containers owned by one CLI invocation."""
+
+    def __init__(self, run_id: str | None = None) -> None:
+        self.run_id = run_id or uuid4().hex
+        self._lock = RLock()
+        self._processes: set[subprocess.Popen[str]] = set()
+        self._launched = False
+        self._stopping = False
+        self._cleanup_in_progress = False
+        self._cleanup_error: str | None = None
+
+    @property
+    def label(self) -> str:
+        return f"{DOCKER_RUN_LABEL}={self.run_id}"
+
+    @property
+    def launched(self) -> bool:
+        with self._lock:
+            return self._launched
+
+    def options(self) -> list[str]:
+        """Return ``docker run`` options identifying this invocation."""
+        return ["--label", self.label]
+
+    def run(self, cmd: list[str], what: str) -> str:
+        """Run one labeled container while making its client interruptible."""
+        with self._lock:
+            if self._stopping:
+                raise ConversionError(
+                    f"{what} cancelled because ez-naip is stopping",
+                    command=cmd,
+                )
+            try:
+                process = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+            except OSError as exc:
+                raise ConversionError(
+                    f"Could not start {what}: {exc}",
+                    command=cmd,
+                ) from exc
+            self._processes.add(process)
+            self._launched = True
+
+        try:
+            stdout, stderr = process.communicate()
+        finally:
+            with self._lock:
+                self._processes.discard(process)
+
+        if process.returncode != 0:
+            raise _process_error(
+                cmd,
+                what,
+                process.returncode,
+                stdout or "",
+                stderr or "",
+            )
+        return stdout or ""
+
+    def terminate(self) -> str | None:
+        """Force-remove every container labeled for this invocation."""
+        with self._lock:
+            self._stopping = True
+            if not self._launched:
+                return self._cleanup_error
+            if self._cleanup_in_progress:
+                return self._cleanup_error
+            self._cleanup_in_progress = True
+            processes = list(self._processes)
+
+        try:
+            for process in processes:
+                if process.poll() is None:
+                    try:
+                        process.terminate()
+                    except OSError:
+                        pass
+
+            first_error = self._force_remove_labeled()
+            for process in processes:
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    try:
+                        process.kill()
+                    except OSError:
+                        pass
+            second_error = self._force_remove_labeled()
+            remaining, list_error = self._container_ids()
+
+            if list_error is not None:
+                cleanup_error = list_error
+            elif remaining:
+                cleanup_error = (
+                    second_error
+                    or first_error
+                    or "Docker containers remain after forced cleanup: "
+                    + ", ".join(remaining)
+                )
+            else:
+                cleanup_error = None
+            with self._lock:
+                self._cleanup_error = cleanup_error
+            return cleanup_error
+        finally:
+            with self._lock:
+                self._cleanup_in_progress = False
+
+    def _force_remove_labeled(self) -> str | None:
+        container_ids, error = self._container_ids()
+        if error is not None or not container_ids:
+            return error
+        try:
+            result = subprocess.run(
+                ["docker", "rm", "--force", *container_ids],
+                capture_output=True,
+                text=True,
+            )
+        except OSError as exc:
+            return f"Could not force-remove ez-naip Docker containers: {exc}"
+        if result.returncode == 0:
+            return None
+        detail = (result.stderr or result.stdout or "").strip()
+        return f"Could not force-remove ez-naip Docker containers: {detail}"
+
+    def _container_ids(self) -> tuple[list[str], str | None]:
+        try:
+            result = subprocess.run(
+                [
+                    "docker",
+                    "ps",
+                    "--all",
+                    "--quiet",
+                    "--filter",
+                    f"label={self.label}",
+                ],
+                capture_output=True,
+                text=True,
+            )
+        except OSError as exc:
+            return [], f"Could not list ez-naip Docker containers: {exc}"
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout or "").strip()
+            return [], f"Could not list ez-naip Docker containers: {detail}"
+        return [line for line in result.stdout.splitlines() if line], None
 
 
 @dataclass(frozen=True)
@@ -91,20 +262,31 @@ def _mrsid_platform_args() -> list[str]:
 
 
 def _run(cmd: list[str], what: str) -> str:
-    result = subprocess.run(cmd, capture_output=True, text=True)
-    if result.returncode != 0:
-        tail = (result.stderr or result.stdout or "").strip()[-2000:]
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True)
+    except OSError as exc:
         raise ConversionError(
-            f"{what} failed (exit {result.returncode}):\n{tail}",
+            f"Could not start {what}: {exc}",
             command=cmd,
-            stdout=result.stdout or "",
-            stderr=result.stderr or "",
+        ) from exc
+    if result.returncode != 0:
+        raise _process_error(
+            cmd,
+            what,
+            result.returncode,
+            result.stdout or "",
+            result.stderr or "",
         )
     return result.stdout or ""
 
 
 def _docker(
-    workdir: Path, image: str, args: list[str], *, mrsid_image: bool = False
+    workdir: Path,
+    image: str,
+    args: list[str],
+    *,
+    mrsid_image: bool = False,
+    docker_run: DockerRun | None = None,
 ) -> list[str]:
     # :z relabels the mount for SELinux hosts and is ignored elsewhere.
     platform_args = _mrsid_platform_args() if mrsid_image else []
@@ -112,6 +294,7 @@ def _docker(
         "docker",
         "run",
         "--rm",
+        *(docker_run.options() if docker_run is not None else []),
         *platform_args,
         "-v",
         f"{workdir.resolve()}:/data:z",
@@ -196,11 +379,20 @@ def _finish_output(part: Path, output: Path) -> None:
         part_aux.replace(Path(f"{output}.aux.xml"))
 
 
-def _run_output(cmd: list[str], what: str, part: Path, output: Path) -> float:
+def _run_output(
+    cmd: list[str],
+    what: str,
+    part: Path,
+    output: Path,
+    docker_run: DockerRun | None = None,
+) -> float:
     _remove_dataset(part)
     started = time.monotonic()
     try:
-        _run(cmd, what)
+        if docker_run is None:
+            _run(cmd, what)
+        else:
+            docker_run.run(cmd, what)
         _finish_output(part, output)
     except Exception:
         _remove_dataset(part)
@@ -236,6 +428,7 @@ def decode_mrsid(
     image: str = DEFAULT_GDAL_IMAGE,
     cachemax: int = DEFAULT_GDAL_CACHEMAX,
     jpeg_quality: int = DEFAULT_JPEG_QUALITY,
+    docker_run: DockerRun | None = None,
 ) -> float:
     """Decode the archive's MrSID into a JPEG-compressed GeoTIFF."""
     workdir = paths.output.parent
@@ -260,10 +453,17 @@ def decode_mrsid(
         _container_path(workdir, part),
     ]
     return _run_output(
-        _docker(workdir, image, command, mrsid_image=True),
+        _docker(
+            workdir,
+            image,
+            command,
+            mrsid_image=True,
+            docker_run=docker_run,
+        ),
         f"gdal_translate {record.filename}",
         part,
         paths.decoded,
+        docker_run,
     )
 
 
@@ -273,6 +473,7 @@ def mask_nearblack(
     cachemax: int = DEFAULT_GDAL_CACHEMAX,
     *,
     ycbcr: bool = False,
+    docker_run: DockerRun | None = None,
 ) -> float:
     """Mask the black collar and write a JPEG-compressed intermediate."""
     workdir = paths.output.parent
@@ -298,10 +499,16 @@ def mask_nearblack(
         _container_path(workdir, paths.decoded),
     ]
     return _run_output(
-        _docker(workdir, MODERN_GDAL_IMAGE, command),
+        _docker(
+            workdir,
+            MODERN_GDAL_IMAGE,
+            command,
+            docker_run=docker_run,
+        ),
         f"nearblack {paths.output.name}",
         part,
         paths.masked,
+        docker_run,
     )
 
 
@@ -311,6 +518,7 @@ def warp_cog(
     t_srs: str | None = None,
     warp_memory: int = DEFAULT_WARP_MEMORY,
     cachemax: int = DEFAULT_GDAL_CACHEMAX,
+    docker_run: DockerRun | None = None,
 ) -> float:
     """Create the final JPEG COG, optionally reprojecting it."""
     workdir = paths.output.parent
@@ -345,10 +553,16 @@ def warp_cog(
         _container_path(workdir, part),
     ]
     return _run_output(
-        _docker(workdir, MODERN_GDAL_IMAGE, command),
+        _docker(
+            workdir,
+            MODERN_GDAL_IMAGE,
+            command,
+            docker_run=docker_run,
+        ),
         f"gdalwarp {paths.output.name}",
         part,
         paths.output,
+        docker_run,
     )
 
 
@@ -405,6 +619,7 @@ def convert(
     keep_sid: bool = False,
     keep_src: bool = False,
     on_stage: StageCallback | None = None,
+    docker_run: DockerRun | None = None,
 ) -> Timings:
     """Run the resumable decode -> nearblack -> COG pipeline for one record."""
     paths = conversion_paths(record, output)
@@ -429,6 +644,7 @@ def convert(
                 image=image,
                 cachemax=cachemax,
                 jpeg_quality=jpeg_quality,
+                docker_run=docker_run,
             )
             timings.append(("decode", seconds))
             _report_stage(on_stage, "decode", "completed", seconds)
@@ -439,12 +655,20 @@ def convert(
             jpeg_quality,
             cachemax,
             ycbcr=_uses_ycbcr(record),
+            docker_run=docker_run,
         )
         timings.append(("nearblack", seconds))
         _report_stage(on_stage, "nearblack", "completed", seconds)
 
     _report_stage(on_stage, "cog", "started")
-    seconds = warp_cog(paths, jpeg_quality, t_srs, warp_memory, cachemax)
+    seconds = warp_cog(
+        paths,
+        jpeg_quality,
+        t_srs,
+        warp_memory,
+        cachemax,
+        docker_run,
+    )
     timings.append(("cog", seconds))
 
     cleanup_conversion(

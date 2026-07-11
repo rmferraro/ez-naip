@@ -2,6 +2,7 @@
 
 import zipfile
 from pathlib import Path
+from threading import Event, Thread
 
 import pytest
 
@@ -356,3 +357,128 @@ def test_failed_process_preserves_full_diagnostics_for_logging(monkeypatch):
     assert caught.value.stderr == stderr
     assert "final diagnostic" in str(caught.value)
     assert "early diagnostic" not in str(caught.value)
+
+
+def test_docker_command_has_invocation_label(tmp_path):
+    docker_run = converter.DockerRun("test-run")
+
+    command = converter._docker(
+        tmp_path,
+        converter.MODERN_GDAL_IMAGE,
+        ["gdalinfo", "/data/input.tif"],
+        docker_run=docker_run,
+    )
+
+    label_index = command.index("--label")
+    assert command[label_index + 1] == "org.eznaip.run_id=test-run"
+
+
+def test_docker_run_force_removes_only_labeled_containers(monkeypatch):
+    docker_run = converter.DockerRun("test-run")
+    containers = ["container-one", "container-two"]
+    calls: list[list[str]] = []
+
+    class CompletedProcess:
+        returncode = 0
+
+        def communicate(self):
+            return "", ""
+
+    monkeypatch.setattr(
+        converter.subprocess,
+        "Popen",
+        lambda *_args, **_kwargs: CompletedProcess(),
+    )
+
+    def fake_run(command, **_kwargs):
+        calls.append(command)
+        if command[:2] == ["docker", "ps"]:
+            return converter.subprocess.CompletedProcess(
+                command,
+                0,
+                stdout="\n".join(containers),
+                stderr="",
+            )
+        assert command == ["docker", "rm", "--force", *containers]
+        containers.clear()
+        return converter.subprocess.CompletedProcess(
+            command,
+            0,
+            stdout="",
+            stderr="",
+        )
+
+    monkeypatch.setattr(converter.subprocess, "run", fake_run)
+    docker_run.run(["docker", "run", "image"], "test container")
+
+    assert docker_run.terminate() is None
+    ps_calls = [command for command in calls if command[:2] == ["docker", "ps"]]
+    assert ps_calls
+    assert all(
+        command[-2:] == ["--filter", "label=org.eznaip.run_id=test-run"]
+        for command in ps_calls
+    )
+    assert ["docker", "rm", "--force", "container-one", "container-two"] in calls
+
+
+def test_docker_run_termination_unblocks_active_container(monkeypatch):
+    docker_run = converter.DockerRun("test-run")
+    started = Event()
+    stopped = Event()
+    errors: list[BaseException] = []
+
+    class RunningProcess:
+        returncode = None
+
+        def communicate(self):
+            started.set()
+            assert stopped.wait(timeout=2)
+            return "partial output", "terminated"
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            self.returncode = -15
+            stopped.set()
+
+        def wait(self, timeout=None):
+            assert stopped.wait(timeout=timeout)
+            return self.returncode
+
+    process = RunningProcess()
+    monkeypatch.setattr(
+        converter.subprocess,
+        "Popen",
+        lambda *_args, **_kwargs: process,
+    )
+    monkeypatch.setattr(
+        converter.subprocess,
+        "run",
+        lambda command, **_kwargs: converter.subprocess.CompletedProcess(
+            command,
+            0,
+            stdout="",
+            stderr="",
+        ),
+    )
+
+    def run_container():
+        try:
+            docker_run.run(["docker", "run", "image"], "test container")
+        except BaseException as exc:
+            errors.append(exc)
+
+    worker = Thread(target=run_container)
+    worker.start()
+    assert started.wait(timeout=2)
+
+    assert docker_run.terminate() is None
+    worker.join(timeout=2)
+
+    assert not worker.is_alive()
+    assert len(errors) == 1
+    assert isinstance(errors[0], converter.ConversionError)
+    assert "exit -15" in str(errors[0])
+    with pytest.raises(converter.ConversionError, match="ez-naip is stopping"):
+        docker_run.run(["docker", "run", "another-image"], "another container")

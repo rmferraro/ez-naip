@@ -54,6 +54,112 @@ def test_root_exposes_only_download_command():
     assert "index" not in result.stdout
 
 
+def test_docker_signal_guard_cleans_before_interrupt(monkeypatch):
+    events: list[str] = []
+    installed: dict[int, object] = {}
+
+    class FakeDockerRun:
+        def terminate(self):
+            events.append("cleanup")
+
+    def previous_handler(_signum, _frame):
+        events.append("interrupt")
+        raise KeyboardInterrupt
+
+    def fake_getsignal(handled_signal):
+        if handled_signal == cli.signal.SIGINT:
+            return previous_handler
+        return cli.signal.SIG_IGN
+
+    def fake_signal(handled_signal, handler):
+        installed[handled_signal] = handler
+
+    monkeypatch.setattr(cli.signal, "getsignal", fake_getsignal)
+    monkeypatch.setattr(cli.signal, "signal", fake_signal)
+
+    with cli._docker_signal_guard(FakeDockerRun()):
+        handler = installed[cli.signal.SIGINT]
+        with pytest.raises(KeyboardInterrupt):
+            handler(cli.signal.SIGINT, None)
+
+    assert events == ["cleanup", "interrupt"]
+
+
+def test_worker_pool_cleans_docker_before_waiting_on_abnormal_exit(monkeypatch):
+    events: list[str] = []
+
+    class FakeDockerRun:
+        def terminate(self):
+            events.append("cleanup")
+
+    class FakeExecutor:
+        def __init__(self, **_options):
+            pass
+
+        def shutdown(self, *, wait, cancel_futures=False):
+            events.append(f"shutdown:{wait}:{cancel_futures}")
+
+    monkeypatch.setattr(cli, "ThreadPoolExecutor", FakeExecutor)
+
+    with pytest.raises(RuntimeError, match="unexpected"):
+        with cli._worker_pool(2, "convert", FakeDockerRun()):
+            raise RuntimeError("unexpected")
+
+    assert events == ["cleanup", "shutdown:True:True"]
+
+
+def test_download_cleans_docker_run_after_unexpected_error(monkeypatch):
+    docker_runs = []
+
+    class FakeDockerRun:
+        launched = True
+
+        def __init__(self):
+            self.terminate_calls = 0
+            docker_runs.append(self)
+
+        def terminate(self):
+            self.terminate_calls += 1
+            return None
+
+    monkeypatch.setattr(cli, "DockerRun", FakeDockerRun)
+    monkeypatch.setattr(
+        cli,
+        "_execute_download",
+        lambda **_options: (_ for _ in ()).throw(RuntimeError("unexpected")),
+    )
+
+    result = runner.invoke(cli.app, ["download", "--state", "OH"])
+
+    assert result.exit_code == 1
+    assert len(docker_runs) == 1
+    assert docker_runs[0].terminate_calls == 1
+
+
+def test_download_leaves_successful_docker_cleanup_to_rm(monkeypatch):
+    docker_runs = []
+
+    class FakeDockerRun:
+        launched = True
+
+        def __init__(self):
+            self.terminate_calls = 0
+            docker_runs.append(self)
+
+        def terminate(self):
+            self.terminate_calls += 1
+            return None
+
+    monkeypatch.setattr(cli, "DockerRun", FakeDockerRun)
+    monkeypatch.setattr(cli, "_execute_download", lambda **_options: None)
+
+    result = runner.invoke(cli.app, ["download", "--state", "OH"])
+
+    assert result.exit_code == 0
+    assert len(docker_runs) == 1
+    assert docker_runs[0].terminate_calls == 0
+
+
 def test_download_does_not_expose_removed_legacy_options():
     result = runner.invoke(cli.app, ["download", "--help"])
 
@@ -616,7 +722,7 @@ def test_cli_writes_requested_log_file(tmp_path, monkeypatch):
     assert result.exit_code == 0
     assert captured["run_log"].path == log_path
     assert "Writing detailed log to" in result.stdout
-    assert str(log_path) in result.stdout
+    assert str(log_path) in result.stdout.replace("\n", "")
     assert "run status=started" in logged
     assert 'state="OH"' in logged
     assert "selection status=complete archives=1 years=1" in logged

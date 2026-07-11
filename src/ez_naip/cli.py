@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import signal
 import shutil
 import sys
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 from enum import Enum
 from pathlib import Path
 from time import monotonic
+from types import FrameType
 from typing import Optional
 
 import typer
@@ -24,6 +28,7 @@ from .converter import (
     DEFAULT_JPEG_QUALITY,
     DEFAULT_WARP_MEMORY,
     ConversionError,
+    DockerRun,
     StageEvent,
     cleanup_conversion,
     convert,
@@ -59,6 +64,59 @@ class Product(str, Enum):
     m = "m"  # 4-band multispectral
     n = "n"  # natural color
     c = "c"  # color infrared
+
+
+@contextmanager
+def _docker_signal_guard(docker_run: DockerRun) -> Iterator[None]:
+    """Force container cleanup before normal signal handling unwinds workers."""
+    previous_handlers: dict[int, object] = {}
+
+    def terminate(signum: int, frame: FrameType | None) -> None:
+        docker_run.terminate()
+        previous = previous_handlers[signum]
+        if callable(previous):
+            previous(signum, frame)
+        if signum == signal.SIGINT:
+            raise KeyboardInterrupt
+        raise SystemExit(128 + signum)
+
+    handled_signals = [signal.SIGINT, signal.SIGTERM]
+    if hasattr(signal, "SIGHUP"):
+        handled_signals.append(signal.SIGHUP)
+    for handled_signal in handled_signals:
+        previous = signal.getsignal(handled_signal)
+        if previous == signal.SIG_IGN:
+            continue
+        previous_handlers[handled_signal] = previous
+        signal.signal(handled_signal, terminate)
+
+    try:
+        yield
+    finally:
+        for handled_signal, previous in previous_handlers.items():
+            signal.signal(handled_signal, previous)
+
+
+@contextmanager
+def _worker_pool(
+    max_workers: int,
+    thread_name_prefix: str,
+    docker_run: DockerRun | None,
+) -> Iterator[ThreadPoolExecutor]:
+    """Stop containers before waiting for workers after an abnormal exit."""
+    pool = ThreadPoolExecutor(
+        max_workers=max_workers,
+        thread_name_prefix=thread_name_prefix,
+    )
+    try:
+        yield pool
+    except BaseException:
+        if docker_run is not None:
+            docker_run.terminate()
+        pool.shutdown(wait=True, cancel_futures=True)
+        raise
+    else:
+        pool.shutdown(wait=True)
 
 
 def _validate_state(state: str) -> str:
@@ -270,28 +328,46 @@ def download(
             workers=workers,
             convert_workers=convert_workers,
         )
-        _execute_download(
-            state=state,
-            year=year,
-            product=product,
-            output_dir=output_dir,
-            temp_dir=temp_dir,
-            keep_zip=keep_zip,
-            keep_sid=keep_sid,
-            keep_src=keep_src,
-            no_convert=no_convert,
-            dry_run=dry_run,
-            jpeg_quality=jpeg_quality,
-            t_srs=t_srs,
-            warp_memory=warp_memory,
-            workers=workers,
-            convert_workers=convert_workers,
-            gdal_image=gdal_image,
-            gdal_cachemax=gdal_cachemax,
-            refresh=refresh,
-            yes=yes,
-            run_log=run_log,
-        )
+        docker_run = DockerRun()
+        try:
+            with _docker_signal_guard(docker_run):
+                _execute_download(
+                    state=state,
+                    year=year,
+                    product=product,
+                    output_dir=output_dir,
+                    temp_dir=temp_dir,
+                    keep_zip=keep_zip,
+                    keep_sid=keep_sid,
+                    keep_src=keep_src,
+                    no_convert=no_convert,
+                    dry_run=dry_run,
+                    jpeg_quality=jpeg_quality,
+                    t_srs=t_srs,
+                    warp_memory=warp_memory,
+                    workers=workers,
+                    convert_workers=convert_workers,
+                    gdal_image=gdal_image,
+                    gdal_cachemax=gdal_cachemax,
+                    refresh=refresh,
+                    yes=yes,
+                    run_log=run_log,
+                    docker_run=docker_run,
+                )
+        except BaseException:
+            cleanup_error = docker_run.terminate()
+            if docker_run.launched:
+                if cleanup_error is None:
+                    run_log.info("docker_cleanup status=complete")
+                else:
+                    run_log.error(
+                        "docker_cleanup status=failed "
+                        f"error={cleanup_error!r}"
+                    )
+                    console.print(
+                        f"[yellow]Docker cleanup failed: {cleanup_error}[/yellow]"
+                    )
+            raise
 
 
 def _execute_download(
@@ -316,6 +392,7 @@ def _execute_download(
     refresh: bool,
     yes: bool,
     run_log: RunLog,
+    docker_run: DockerRun,
 ) -> None:
     """Validate and execute a download command with an active run log."""
     state = _validate_state(state)
@@ -416,6 +493,7 @@ def _execute_download(
             convert_workers=convert_workers,
             output_store=output_store,
             run_log=run_log,
+            docker_run=docker_run,
         )
     except StorageError as exc:
         run_log.exception("workflow status=failed", exc)
@@ -515,6 +593,7 @@ def _run_workflow(
     convert_workers: int,
     output_store: OutputStore | None = None,
     run_log: RunLog | None = None,
+    docker_run: DockerRun | None = None,
 ) -> list[tuple[str, str]]:
     """Download one year at a time, then convert its archives in parallel."""
     destination = output_store or OutputStore.from_url(output_dir)
@@ -667,6 +746,7 @@ def _run_workflow(
             on_stage=lambda stage, event, seconds: conversion_event(
                 record, stage, event, seconds
             ),
+            docker_run=docker_run,
         )
         reconcile_conversion(record, timings)
         if destination.is_remote:
@@ -685,9 +765,7 @@ def _run_workflow(
             workdir.mkdir(parents=True, exist_ok=True)
 
             if no_convert:
-                with ThreadPoolExecutor(
-                    max_workers=workers, thread_name_prefix="download"
-                ) as pool:
+                with _worker_pool(workers, "download", docker_run) as pool:
                     futures = {
                         pool.submit(download_only, record, workdir): record
                         for record in records
@@ -722,9 +800,7 @@ def _run_workflow(
                     pending.append((record, output, relative))
 
             ready: list[tuple[CcmRecord, Path, str]] = []
-            with ThreadPoolExecutor(
-                max_workers=workers, thread_name_prefix="download"
-            ) as pool:
+            with _worker_pool(workers, "download", docker_run) as pool:
                 downloads = {}
                 for record, output, relative in pending:
                     paths = conversion_paths(record, output)
@@ -748,8 +824,10 @@ def _run_workflow(
                     except Exception as exc:
                         fail(record, exc, "download")
 
-            with ThreadPoolExecutor(
-                max_workers=convert_workers, thread_name_prefix="convert"
+            with _worker_pool(
+                convert_workers,
+                "convert",
+                docker_run,
             ) as pool:
                 conversions = {
                     pool.submit(convert_record, record, output, relative): (
