@@ -68,6 +68,9 @@ ez-naip download --state RI -y 2023 -o gs://my-bucket/naip \
 
 # Download and extract MrSID files without Docker
 ez-naip download --state RI -y 2016 --no-convert -o ./naip
+
+# Keep an append-only record of per-file timings and detailed failures
+ez-naip download --state RI -y 2023 -o ./naip --log-file ./ez-naip.log
 ```
 
 Run `ez-naip download --help` for the complete option list.
@@ -98,6 +101,15 @@ once per completed or resumed stage, for a total of files multiplied by stages.
 Interactive terminals use a resize-aware alternate screen while work is active,
 then print the final table back to normal terminal history. With `--no-convert`,
 the table contains `Download` and `Extract` instead.
+
+Use `--log-file PATH` to append a durable record of the run to a local text
+file. The log records the selection and run configuration, plus every archive's
+started, completed, skipped, or failed stages. Completed stages include their
+exact runtime in seconds, while failed stages include elapsed time, the Python
+traceback, and complete captured Docker/GDAL stdout and stderr. Each invocation
+adds its own start and completion/failure markers, so reusing one path preserves
+earlier runs. Logging is optional and does not change the live table or output
+layout.
 
 ### Why `nearblack`?
 

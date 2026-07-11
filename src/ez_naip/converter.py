@@ -37,6 +37,19 @@ StageCallback = Callable[[str, StageEvent, float | None], None]
 class ConversionError(Exception):
     """A Docker or GDAL conversion step failed."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        command: list[str] | None = None,
+        stdout: str = "",
+        stderr: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.command = tuple(command) if command is not None else None
+        self.stdout = stdout
+        self.stderr = stderr
+
 
 @dataclass(frozen=True)
 class ConversionPaths:
@@ -80,7 +93,12 @@ def _run(cmd: list[str], what: str) -> str:
     result = subprocess.run(cmd, capture_output=True, text=True)
     if result.returncode != 0:
         tail = (result.stderr or result.stdout or "").strip()[-2000:]
-        raise ConversionError(f"{what} failed (exit {result.returncode}):\n{tail}")
+        raise ConversionError(
+            f"{what} failed (exit {result.returncode}):\n{tail}",
+            command=cmd,
+            stdout=result.stdout or "",
+            stderr=result.stderr or "",
+        )
     return result.stdout or ""
 
 

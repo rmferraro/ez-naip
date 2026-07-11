@@ -41,6 +41,7 @@ from .dashboard import (
 from .downloader import download_zip
 from .fips import VALID_STATES
 from .resolver import resolve
+from .run_log import RunLog
 from .storage import OutputStore, StorageError
 
 app = typer.Typer(
@@ -221,6 +222,12 @@ def download(
         min=64,
         help="GDAL block cache per conversion, MB",
     ),
+    log_file: Optional[Path] = typer.Option(
+        None,
+        "--log-file",
+        dir_okay=False,
+        help="Append per-file timings and detailed errors to this log file",
+    ),
     refresh: bool = typer.Option(
         False, "--refresh", help="Ignore the cached Box catalog"
     ),
@@ -233,6 +240,84 @@ def download(
     Every archive is decoded with the MrSID-enabled image, passed through
     nearblack with a dataset mask, then warped to a JPEG-compressed COG.
     """
+    try:
+        run_log = RunLog(log_file)
+    except OSError as exc:
+        console.print(f"[red]Cannot open log file {log_file}: {exc}[/red]")
+        raise typer.Exit(1)
+
+    if run_log.path is not None:
+        console.print(f"Writing detailed log to [bold]{run_log.path}[/bold].")
+
+    with run_log:
+        run_log.configuration(
+            ez_naip_version=__version__,
+            state=state.upper(),
+            years=year if year else "all",
+            product=product.value if product else "best available",
+            output=output_dir,
+            temp_dir=temp_dir if temp_dir is not None else "default",
+            no_convert=no_convert,
+            dry_run=dry_run,
+            keep_zip=keep_zip,
+            keep_sid=keep_sid,
+            keep_src=keep_src,
+            jpeg_quality=jpeg_quality,
+            t_srs=t_srs if t_srs is not None else "source",
+            warp_memory_mb=warp_memory,
+            gdal_cachemax_mb=gdal_cachemax,
+            gdal_image=gdal_image,
+            workers=workers,
+            convert_workers=convert_workers,
+        )
+        _execute_download(
+            state=state,
+            year=year,
+            product=product,
+            output_dir=output_dir,
+            temp_dir=temp_dir,
+            keep_zip=keep_zip,
+            keep_sid=keep_sid,
+            keep_src=keep_src,
+            no_convert=no_convert,
+            dry_run=dry_run,
+            jpeg_quality=jpeg_quality,
+            t_srs=t_srs,
+            warp_memory=warp_memory,
+            workers=workers,
+            convert_workers=convert_workers,
+            gdal_image=gdal_image,
+            gdal_cachemax=gdal_cachemax,
+            refresh=refresh,
+            yes=yes,
+            run_log=run_log,
+        )
+
+
+def _execute_download(
+    *,
+    state: str,
+    year: list[int] | None,
+    product: Product | None,
+    output_dir: str,
+    temp_dir: Path | None,
+    keep_zip: bool,
+    keep_sid: bool,
+    keep_src: bool,
+    no_convert: bool,
+    dry_run: bool,
+    jpeg_quality: int,
+    t_srs: str | None,
+    warp_memory: int,
+    workers: int,
+    convert_workers: int,
+    gdal_image: str,
+    gdal_cachemax: int,
+    refresh: bool,
+    yes: bool,
+    run_log: RunLog,
+) -> None:
+    """Validate and execute a download command with an active run log."""
     state = _validate_state(state)
 
     output_store: OutputStore | None = None
@@ -240,6 +325,7 @@ def download(
         try:
             output_store = OutputStore.from_url(output_dir)
         except StorageError as exc:
+            run_log.exception("output_store status=failed", exc)
             console.print(f"[red]{exc}[/red]")
             raise typer.Exit(1)
         _validate_output_options(
@@ -257,6 +343,7 @@ def download(
         client.close()
 
     if not records:
+        run_log.error("selection status=failed reason=\"no matching datasets\"")
         console.print("[red]No matching NAIP datasets found.[/red]")
         raise typer.Exit(1)
 
@@ -270,8 +357,10 @@ def download(
     ]
 
     total = sum(record.size_bytes or 0 for record in records)
+    run_log.matched(len(records), len(records_by_year), total)
     if dry_run:
         _print_matches(records, total)
+        run_log.info("run mode=dry_run status=complete")
         return
 
     assert output_store is not None
@@ -287,6 +376,10 @@ def download(
     )
     if total > CONFIRM_THRESHOLD_BYTES and not yes:
         if not sys.stdin.isatty():
+            run_log.error(
+                "confirmation status=failed reason=\"--yes required for "
+                "non-interactive download over 50 GB\""
+            )
             console.print(
                 "[red]Download exceeds 50 GB; re-run with --yes to proceed.[/red]"
             )
@@ -298,6 +391,7 @@ def download(
             try:
                 preflight(gdal_image)
             except ConversionError as exc:
+                run_log.exception("preflight status=failed", exc)
                 console.print(f"[red]{exc}[/red]")
                 raise typer.Exit(1)
 
@@ -321,13 +415,18 @@ def download(
             workers=workers,
             convert_workers=convert_workers,
             output_store=output_store,
+            run_log=run_log,
         )
     except StorageError as exc:
+        run_log.exception("workflow status=failed", exc)
         console.print(f"[red]{exc}[/red]")
         if output_store.is_remote:
             console.print(f"[yellow]Local staging retained at {work_root}[/yellow]")
         raise typer.Exit(1)
     if failures:
+        run_log.error(
+            f"workflow status=failed failed_archives={len(failures)}"
+        )
         console.print(f"[red]{len(failures)} archive(s) failed:[/red]")
         for label, error in failures:
             console.print(f"  [red]{label}[/red]: {error}")
@@ -339,12 +438,17 @@ def download(
         try:
             _remove_staging_tree(work_root)
         except OSError as exc:
+            run_log.exception("staging_cleanup status=failed", exc)
             console.print(
                 f"[red]Outputs were uploaded, but local staging cleanup failed: "
                 f"{exc}[/red]"
             )
             console.print(f"[yellow]Local staging remains at {work_root}[/yellow]")
             raise typer.Exit(1)
+    run_log.info(
+        f"workflow status=complete archives={len(records)} "
+        f"years={len(records_by_year)}"
+    )
     console.print(
         f"[green]Done: {len(records_by_year)} year(s) of {state} in {output_dir}[/green]"
     )
@@ -410,6 +514,7 @@ def _run_workflow(
     workers: int,
     convert_workers: int,
     output_store: OutputStore | None = None,
+    run_log: RunLog | None = None,
 ) -> list[tuple[str, str]]:
     """Download one year at a time, then convert its archives in parallel."""
     destination = output_store or OutputStore.from_url(output_dir)
@@ -420,6 +525,8 @@ def _run_workflow(
     stages = DOWNLOAD_ONLY_STAGES if no_convert else CONVERSION_STAGES
     if destination.is_remote:
         stages += (UPLOAD_STAGE,)
+    workflow_log = run_log or RunLog(None)
+    stage_names = {stage.key: stage.heading for stage in stages}
     dashboard = WorkflowDashboard(
         [
             (_record_key(record), record.filename)
@@ -431,78 +538,121 @@ def _run_workflow(
     )
     failures: list[tuple[str, str]] = []
 
+    def start_stage(record: CcmRecord, stage: str) -> None:
+        row_key = _record_key(record)
+        previous = dashboard.stage_state(row_key, stage)
+        dashboard.start_stage(row_key, stage)
+        current = dashboard.stage_state(row_key, stage)
+        if previous != current and current == "running":
+            workflow_log.stage_started(
+                row_key,
+                record.filename,
+                stage,
+                stage_names[stage],
+            )
+
+    def complete_stage(record: CcmRecord, stage: str, seconds: float) -> None:
+        row_key = _record_key(record)
+        previous = dashboard.stage_state(row_key, stage)
+        dashboard.complete_stage(row_key, stage, seconds)
+        current = dashboard.stage_state(row_key, stage)
+        if previous != current and current == "complete":
+            workflow_log.stage_completed(
+                row_key,
+                record.filename,
+                stage,
+                stage_names[stage],
+                seconds,
+            )
+
+    def skip_stage(record: CcmRecord, stage: str, note: str) -> None:
+        row_key = _record_key(record)
+        previous = dashboard.stage_state(row_key, stage)
+        dashboard.skip_stage(row_key, stage, note)
+        current = dashboard.stage_state(row_key, stage)
+        if previous != current and current == "skipped":
+            workflow_log.stage_skipped(
+                row_key,
+                record.filename,
+                stage,
+                stage_names[stage],
+                note,
+            )
+
+    def skip_file(record: CcmRecord, note: str) -> None:
+        for stage_spec in stages:
+            skip_stage(record, stage_spec.key, note)
+
     def fail(record: CcmRecord, exc: BaseException, stage: str | None = None) -> None:
         failures.append((record.filename, str(exc)))
-        dashboard.fail_file(_record_key(record), stage)
+        row_key = _record_key(record)
+        failed_stage = dashboard.fail_file(row_key, stage)
+        workflow_log.file_failed(
+            row_key,
+            record.filename,
+            failed_stage,
+            stage_names.get(failed_stage) if failed_stage is not None else None,
+            exc,
+        )
 
     def fetch(record: CcmRecord, archive_path: Path) -> Path:
-        row_key = _record_key(record)
         if archive_path.exists():
-            dashboard.skip_stage(row_key, "download", "cached")
+            skip_stage(record, "download", "cached")
             return archive_path
 
-        dashboard.start_stage(row_key, "download")
+        start_stage(record, "download")
         started = monotonic()
-        try:
-            downloaded = download_zip(record, archive_path)
-        except Exception:
-            dashboard.fail_file(row_key, "download")
-            raise
-        dashboard.complete_stage(row_key, "download", monotonic() - started)
+        downloaded = download_zip(record, archive_path)
+        complete_stage(record, "download", monotonic() - started)
         return downloaded
 
     def download_only(record: CcmRecord, workdir: Path) -> Path:
-        row_key = _record_key(record)
         extract_dir = workdir / record.basename
         existing = sorted(extract_dir.rglob("*.[sS][iI][dD]"))
         if existing:
-            dashboard.skip_stage(row_key, "download", "resume")
-            dashboard.skip_stage(row_key, "extract", "resume")
+            skip_stage(record, "download", "resume")
+            skip_stage(record, "extract", "resume")
             return existing[0]
 
         archive = fetch(record, workdir / record.filename)
-        dashboard.start_stage(row_key, "extract")
+        start_stage(record, "extract")
         started = monotonic()
-        try:
-            sid_path = extract_sid(archive, extract_dir)
-        except Exception:
-            dashboard.fail_file(row_key, "extract")
-            raise
+        sid_path = extract_sid(archive, extract_dir)
         extract_seconds = monotonic() - started
         if not keep_zip:
             archive.unlink(missing_ok=True)
-        dashboard.complete_stage(row_key, "extract", extract_seconds)
+        complete_stage(record, "extract", extract_seconds)
         return sid_path
 
     def conversion_event(
-        row_key: str,
+        record: CcmRecord,
         stage: str,
         event: StageEvent,
         seconds: float | None,
     ) -> None:
         if event == "started":
-            dashboard.start_stage(row_key, stage)
+            start_stage(record, stage)
         elif event == "completed":
-            dashboard.complete_stage(row_key, stage, seconds or 0.0)
+            complete_stage(record, stage, seconds or 0.0)
         else:
-            dashboard.skip_stage(row_key, stage, "resume")
+            skip_stage(record, stage, "resume")
 
     def reconcile_conversion(
-        row_key: str, timings: list[tuple[str, float]]
+        record: CcmRecord, timings: list[tuple[str, float]]
     ) -> None:
+        row_key = _record_key(record)
         measured = dict(timings)
         for stage in ("decode", "nearblack", "cog"):
             if dashboard.stage_state(row_key, stage) in {"complete", "skipped"}:
                 continue
             if stage in measured:
-                dashboard.complete_stage(row_key, stage, measured[stage])
+                complete_stage(record, stage, measured[stage])
             else:
-                dashboard.skip_stage(row_key, stage, "resume")
+                skip_stage(record, stage, "resume")
 
     def convert_record(
         record: CcmRecord, output: Path, relative: str
     ) -> list[tuple[str, float]]:
-        row_key = _record_key(record)
         timings = convert(
             record,
             output,
@@ -515,22 +665,18 @@ def _run_workflow(
             keep_sid=keep_sid or destination.is_remote,
             keep_src=keep_src or destination.is_remote,
             on_stage=lambda stage, event, seconds: conversion_event(
-                row_key, stage, event, seconds
+                record, stage, event, seconds
             ),
         )
-        reconcile_conversion(row_key, timings)
+        reconcile_conversion(record, timings)
         if destination.is_remote:
-            dashboard.start_stage(row_key, "upload")
-            try:
-                upload_seconds = destination.publish(output, relative)
-                cleanup_conversion(
-                    conversion_paths(record, output), remove_output=True
-                )
-            except Exception:
-                dashboard.fail_file(row_key, "upload")
-                raise
+            start_stage(record, "upload")
+            upload_seconds = destination.publish(output, relative)
+            cleanup_conversion(
+                conversion_paths(record, output), remove_output=True
+            )
             timings.append(("upload", upload_seconds))
-            dashboard.complete_stage(row_key, "upload", upload_seconds)
+            complete_stage(record, "upload", upload_seconds)
         return timings
 
     with dashboard:
@@ -550,6 +696,9 @@ def _run_workflow(
                         record = futures[future]
                         try:
                             future.result()
+                            workflow_log.file_completed(
+                                _record_key(record), record.filename
+                            )
                         except Exception as exc:
                             fail(record, exc)
                 continue
@@ -565,7 +714,10 @@ def _run_workflow(
             pending: list[tuple[CcmRecord, Path, str]] = []
             for record, output, relative in targets:
                 if destination.exists(relative):
-                    dashboard.skip_file(_record_key(record), "cached")
+                    skip_file(record, "cached")
+                    workflow_log.file_completed(
+                        _record_key(record), record.filename, "cached"
+                    )
                 else:
                     pending.append((record, output, relative))
 
@@ -577,9 +729,7 @@ def _run_workflow(
                 for record, output, relative in pending:
                     paths = conversion_paths(record, output)
                     if output.exists():
-                        dashboard.skip_stage(
-                            _record_key(record), "download", "resume"
-                        )
+                        skip_stage(record, "download", "resume")
                         ready.append((record, output, relative))
                     elif needs_archive(paths):
                         downloads[pool.submit(fetch, record, paths.archive)] = (
@@ -588,9 +738,7 @@ def _run_workflow(
                             relative,
                         )
                     else:
-                        dashboard.skip_stage(
-                            _record_key(record), "download", "resume"
-                        )
+                        skip_stage(record, "download", "resume")
                         ready.append((record, output, relative))
                 for future in as_completed(downloads):
                     record, output, relative = downloads[future]
@@ -615,6 +763,9 @@ def _run_workflow(
                     record, _output, _relative = conversions[future]
                     try:
                         future.result()
+                        workflow_log.file_completed(
+                            _record_key(record), record.filename
+                        )
                     except Exception as exc:
                         fail(record, exc)
     return failures

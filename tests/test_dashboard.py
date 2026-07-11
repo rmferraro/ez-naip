@@ -96,10 +96,11 @@ def test_failure_marks_file_and_leaves_total_incomplete():
     )
     dashboard.complete_stage("first", "download", 1.0)
     dashboard.start_stage("first", "decode")
-    dashboard.fail_file("first", "decode")
+    failed_stage = dashboard.fail_file("first", "decode")
     console.print(dashboard.render())
 
     rendered = output.getvalue()
+    assert failed_stage == "decode"
     assert dashboard.completed_steps == 1
     assert dashboard.stage_state("first", "decode") == "failed"
     assert "[✗]" in rendered

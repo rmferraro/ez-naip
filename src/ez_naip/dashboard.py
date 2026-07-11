@@ -199,20 +199,30 @@ class WorkflowDashboard:
         for stage in self.stages:
             self.skip_stage(row_key, stage.key, note)
 
-    def fail_file(self, row_key: str, stage: str | None = None) -> None:
+    def fail_file(self, row_key: str, stage: str | None = None) -> str | None:
+        """Mark a row failed and return the stage attributed to the failure."""
         with self._lock:
             row = self._row(row_key)
             row.failed = True
-            failed_cell = row.stages.get(stage) if stage is not None else None
+            failed_stage = stage if stage in row.stages else None
+            failed_cell = (
+                row.stages.get(failed_stage)
+                if failed_stage is not None
+                else None
+            )
             if failed_cell is None or failed_cell.state in {"complete", "skipped"}:
-                failed_cell = next(
+                failed_stage = None
+                failed_cell = None
+                running = next(
                     (
-                        cell
-                        for cell in row.stages.values()
+                        (stage_key, cell)
+                        for stage_key, cell in row.stages.items()
                         if cell.state == "running"
                     ),
                     None,
                 )
+                if running is not None:
+                    failed_stage, failed_cell = running
             if failed_cell is not None and failed_cell.state not in {
                 "complete",
                 "skipped",
@@ -221,6 +231,7 @@ class WorkflowDashboard:
                 failed_cell.seconds = None
                 failed_cell.note = None
                 failed_cell.spinner = None
+            return failed_stage
 
     def render(self) -> RenderableType:
         with self._lock:

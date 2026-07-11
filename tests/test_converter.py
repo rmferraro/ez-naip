@@ -281,3 +281,28 @@ def test_extract_sid_rejects_bad_or_empty_archives(tmp_path):
         pass
     with pytest.raises(converter.ConversionError, match="No .sid"):
         converter.extract_sid(empty, tmp_path / "empty")
+
+
+def test_failed_process_preserves_full_diagnostics_for_logging(monkeypatch):
+    stderr = "early diagnostic\n" + "x" * 2500 + "\nfinal diagnostic"
+
+    class FailedProcess:
+        returncode = 2
+        stdout = "full stdout"
+
+    FailedProcess.stderr = stderr
+    monkeypatch.setattr(
+        converter.subprocess,
+        "run",
+        lambda *_args, **_kwargs: FailedProcess(),
+    )
+    command = ["docker", "run", "nearblack"]
+
+    with pytest.raises(converter.ConversionError) as caught:
+        converter._run(command, "nearblack image.tif")
+
+    assert caught.value.command == tuple(command)
+    assert caught.value.stdout == "full stdout"
+    assert caught.value.stderr == stderr
+    assert "final diagnostic" in str(caught.value)
+    assert "early diagnostic" not in str(caught.value)

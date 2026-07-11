@@ -7,6 +7,8 @@ from typer.testing import CliRunner
 
 from ez_naip import cli
 from ez_naip.catalog import CcmRecord
+from ez_naip.converter import ConversionError
+from ez_naip.run_log import RunLog
 from ez_naip.storage import OutputStore, StorageError
 
 runner = CliRunner()
@@ -68,6 +70,7 @@ def test_download_help_describes_cloud_output_and_scratch_directory():
     assert "fsspec" in result.stdout
     assert "cloud URL" in result.stdout
     assert "--temp-dir" in result.stdout
+    assert "--log-file" in result.stdout
 
 
 def test_workflow_downloads_to_src_then_converts(
@@ -162,6 +165,107 @@ def test_download_only_dashboard_tracks_download_and_extract(
     assert dashboards[0].completed_steps == dashboards[0].total_steps == 2
     assert dashboards[0].stage_state(_record_key(), "download") == "complete"
     assert dashboards[0].stage_state(_record_key(), "extract") == "complete"
+
+
+def test_workflow_log_records_per_file_stage_timings(tmp_path, monkeypatch):
+    def fake_download(_record, destination, on_progress=None):
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.touch()
+        return destination
+
+    def fake_convert(_record, output, **_options):
+        output.touch()
+        return [("decode", 1.25), ("nearblack", 12.6), ("cog", 64.0)]
+
+    monkeypatch.setattr(cli, "download_zip", fake_download)
+    monkeypatch.setattr(cli, "convert", fake_convert)
+    log_path = tmp_path / "logs" / "download.log"
+
+    with RunLog(log_path) as run_log:
+        failures = cli._run_workflow(
+            {2023: [record()]},
+            state="OH",
+            output_dir=tmp_path / "output",
+            no_convert=False,
+            keep_zip=False,
+            keep_sid=False,
+            keep_src=False,
+            jpeg_quality=75,
+            t_srs=None,
+            warp_memory=256,
+            gdal_image="klokantech/gdal",
+            gdal_cachemax=512,
+            workers=1,
+            convert_workers=1,
+            run_log=run_log,
+        )
+
+    logged = log_path.read_text()
+    assert failures == []
+    assert f'archive="{record().filename}"' in logged
+    assert 'stage=download stage_name="Download" status=complete' in logged
+    assert 'stage=decode stage_name="MrSID conversion" status=complete' in logged
+    assert "duration_seconds=1.250" in logged
+    assert 'stage=nearblack stage_name="Nearblack" status=complete' in logged
+    assert "duration_seconds=12.600" in logged
+    assert 'stage=cog stage_name="Warp" status=complete' in logged
+    assert "duration_seconds=64.000" in logged
+    assert f'archive="{record().filename}" archive_key=' in logged
+    assert "status=complete" in logged
+
+
+def test_workflow_log_records_failure_stage_and_full_diagnostics(
+    tmp_path, monkeypatch, dashboards
+):
+    def fake_download(_record, destination, on_progress=None):
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.touch()
+        return destination
+
+    def fake_convert(_record, _output, **options):
+        options["on_stage"]("decode", "skipped", None)
+        options["on_stage"]("nearblack", "started", None)
+        raise ConversionError(
+            "nearblack failed (exit 1):\nshort terminal tail",
+            command=["docker", "run", "nearblack"],
+            stdout="complete stdout diagnostics",
+            stderr="complete stderr diagnostics",
+        )
+
+    monkeypatch.setattr(cli, "download_zip", fake_download)
+    monkeypatch.setattr(cli, "convert", fake_convert)
+    log_path = tmp_path / "download.log"
+
+    with RunLog(log_path) as run_log:
+        failures = cli._run_workflow(
+            {2023: [record()]},
+            state="OH",
+            output_dir=tmp_path / "output",
+            no_convert=False,
+            keep_zip=False,
+            keep_sid=False,
+            keep_src=False,
+            jpeg_quality=75,
+            t_srs=None,
+            warp_memory=256,
+            gdal_image="klokantech/gdal",
+            gdal_cachemax=512,
+            workers=1,
+            convert_workers=1,
+            run_log=run_log,
+        )
+
+    logged = log_path.read_text()
+    assert failures == [
+        (record().filename, "nearblack failed (exit 1):\nshort terminal tail")
+    ]
+    assert dashboards[0].stage_state(_record_key(), "nearblack") == "failed"
+    assert 'stage=nearblack stage_name="Nearblack"' in logged
+    assert "status=failed error_type=ConversionError" in logged
+    assert "Traceback (most recent call last)" in logged
+    assert 'command="docker run nearblack"' in logged
+    assert "complete stdout diagnostics" in logged
+    assert "complete stderr diagnostics" in logged
 
 
 def test_cloud_workflow_uploads_final_cog_and_removes_local_copy(
@@ -403,6 +507,27 @@ def test_cli_reports_invalid_cloud_option_combination(monkeypatch):
     assert "only final COGs are uploaded" in result.stderr
 
 
+def test_cli_logs_validation_errors(tmp_path):
+    log_path = tmp_path / "download.log"
+
+    result = runner.invoke(
+        cli.app,
+        [
+            "download",
+            "--state",
+            "invalid",
+            "--log-file",
+            str(log_path),
+        ],
+    )
+
+    logged = log_path.read_text()
+    assert result.exit_code == 2
+    assert "run status=failed exit_code=2" in logged
+    assert "error_type=BadParameter" in logged
+    assert "Unknown state: INVALID" in logged
+
+
 def test_dry_run_does_not_initialize_output_backend(monkeypatch):
     monkeypatch.setattr(
         cli,
@@ -456,6 +581,47 @@ def test_cli_preserves_local_output_workflow(tmp_path, monkeypatch):
     assert captured["output_dir"] == tmp_path
     assert captured["output_store"].is_local
     assert "Done: 1 year(s) of OH" in result.stdout
+
+
+def test_cli_writes_requested_log_file(tmp_path, monkeypatch):
+    captured: dict = {}
+    log_path = tmp_path / "logs" / "download.log"
+    monkeypatch.setattr(
+        cli,
+        "_resolve_records",
+        lambda _client, _state, _years, _product: [record()],
+    )
+    monkeypatch.setattr(cli, "preflight", lambda _image: None)
+
+    def fake_workflow(_records, **options):
+        captured.update(options)
+        return []
+
+    monkeypatch.setattr(cli, "_run_workflow", fake_workflow)
+
+    result = runner.invoke(
+        cli.app,
+        [
+            "download",
+            "--state",
+            "OH",
+            "--output",
+            str(tmp_path / "output"),
+            "--log-file",
+            str(log_path),
+        ],
+    )
+
+    logged = log_path.read_text()
+    assert result.exit_code == 0
+    assert captured["run_log"].path == log_path
+    assert "Writing detailed log to" in result.stdout
+    assert str(log_path) in result.stdout
+    assert "run status=started" in logged
+    assert 'state="OH"' in logged
+    assert "selection status=complete archives=1 years=1" in logged
+    assert "workflow status=complete archives=1 years=1" in logged
+    assert "run status=complete" in logged
 
 
 def test_cli_removes_cloud_staging_after_success(tmp_path, monkeypatch):
