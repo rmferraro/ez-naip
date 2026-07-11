@@ -1,9 +1,10 @@
 """Dockerized MrSID-to-COG conversion for downloaded NAIP archives.
 
-Each archive follows one linear pipeline: extract the MrSID, decode it with
-``klokantech/gdal``, mask its black collar with ``nearblack -setmask``, then
-warp the masked GeoTIFF to a JPEG-compressed COG. The last two steps use a
-modern GDAL image because the MrSID image predates the COG driver.
+Each archive follows one linear pipeline: extract the MrSID, decode it to a
+JPEG-compressed GeoTIFF with ``klokantech/gdal``, mask its black collar with
+``nearblack -setmask``, then warp the masked GeoTIFF to a JPEG-compressed COG.
+The last two steps use a modern GDAL image because the MrSID image predates the
+COG driver.
 """
 
 from __future__ import annotations
@@ -207,13 +208,36 @@ def _run_output(cmd: list[str], what: str, part: Path, output: Path) -> float:
     return time.monotonic() - started
 
 
+def _uses_ycbcr(record: CcmRecord) -> bool:
+    """Whether conversion produces a three-band color intermediate."""
+    return record.rgb_from_m or record.product in {"n", "c"}
+
+
+def _jpeg_options(jpeg_quality: int, *, ycbcr: bool) -> list[str]:
+    options = [
+        "-co",
+        "COMPRESS=JPEG",
+        "-co",
+        f"JPEG_QUALITY={jpeg_quality}",
+    ]
+    if ycbcr:
+        options += [
+            "-co",
+            "PHOTOMETRIC=YCBCR",
+            "-co",
+            "INTERLEAVE=PIXEL",
+        ]
+    return options
+
+
 def decode_mrsid(
     record: CcmRecord,
     paths: ConversionPaths,
     image: str = DEFAULT_GDAL_IMAGE,
     cachemax: int = DEFAULT_GDAL_CACHEMAX,
+    jpeg_quality: int = DEFAULT_JPEG_QUALITY,
 ) -> float:
-    """Decode the archive's MrSID into a lossless intermediate GeoTIFF."""
+    """Decode the archive's MrSID into a JPEG-compressed GeoTIFF."""
     workdir = paths.output.parent
     paths.decoded.parent.mkdir(parents=True, exist_ok=True)
     sid_path = extract_sid(paths.archive, paths.extract_dir)
@@ -231,10 +255,7 @@ def decode_mrsid(
         "TILED=YES",
         "-co",
         "BIGTIFF=IF_SAFER",
-        "-co",
-        "COMPRESS=DEFLATE",
-        "-co",
-        "PREDICTOR=2",
+        *_jpeg_options(jpeg_quality, ycbcr=_uses_ycbcr(record)),
         _container_path(workdir, sid_path),
         _container_path(workdir, part),
     ]
@@ -250,6 +271,8 @@ def mask_nearblack(
     paths: ConversionPaths,
     jpeg_quality: int = DEFAULT_JPEG_QUALITY,
     cachemax: int = DEFAULT_GDAL_CACHEMAX,
+    *,
+    ycbcr: bool = False,
 ) -> float:
     """Mask the black collar and write a JPEG-compressed intermediate."""
     workdir = paths.output.parent
@@ -271,10 +294,7 @@ def mask_nearblack(
         "TILED=YES",
         "-co",
         "BIGTIFF=IF_SAFER",
-        "-co",
-        "COMPRESS=JPEG",
-        "-co",
-        f"JPEG_QUALITY={jpeg_quality}",
+        *_jpeg_options(jpeg_quality, ycbcr=ycbcr),
         _container_path(workdir, paths.decoded),
     ]
     return _run_output(
@@ -403,12 +423,23 @@ def convert(
             _report_stage(on_stage, "decode", "skipped")
         else:
             _report_stage(on_stage, "decode", "started")
-            seconds = decode_mrsid(record, paths, image, cachemax)
+            seconds = decode_mrsid(
+                record,
+                paths,
+                image=image,
+                cachemax=cachemax,
+                jpeg_quality=jpeg_quality,
+            )
             timings.append(("decode", seconds))
             _report_stage(on_stage, "decode", "completed", seconds)
 
         _report_stage(on_stage, "nearblack", "started")
-        seconds = mask_nearblack(paths, jpeg_quality, cachemax)
+        seconds = mask_nearblack(
+            paths,
+            jpeg_quality,
+            cachemax,
+            ycbcr=_uses_ycbcr(record),
+        )
         timings.append(("nearblack", seconds))
         _report_stage(on_stage, "nearblack", "completed", seconds)
 

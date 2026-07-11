@@ -81,7 +81,7 @@ Each archive is handled independently:
 
 1. Stream the zip from Box to a `.part` file, then rename it atomically.
 2. Extract the MrSID and run `gdal_translate` in `klokantech/gdal`, producing a
-   lossless intermediate GeoTIFF.
+   JPEG-compressed intermediate GeoTIFF.
 3. Run `nearblack -setmask` in the modern GDAL image and write a
    JPEG-compressed GeoTIFF.
 4. Run `gdalwarp -of COG` on the masked image, adding `-t_srs` only when
@@ -90,6 +90,12 @@ Each archive is handled independently:
 5. For cloud output, upload the complete local COG to a unique temporary object,
    verify its size, promote it to the final object name, and verify it again.
 6. Delete local staging only after the final cloud object is confirmed.
+
+Three-band natural-color, color-infrared, and RGB-fallback intermediates use
+`PHOTOMETRIC=YCBCR` with pixel interleaving. This substantially reduces their
+scratch footprint compared with RGB JPEG or lossless DEFLATE. Four-band
+multispectral intermediates remain pixel-interleaved JPEG but omit YCbCr,
+because GDAL only permits `PHOTOMETRIC=YCBCR` for three-band rasters.
 
 While the workflow runs, a live table shows one row per archive. Local
 conversion rows contain `Download`, `MrSID conversion`, `Nearblack`, and `Warp`

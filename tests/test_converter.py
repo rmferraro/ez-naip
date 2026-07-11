@@ -9,12 +9,12 @@ from ez_naip import converter
 from ez_naip.catalog import CcmRecord
 
 
-def record(rgb_from_m: bool = False) -> CcmRecord:
+def record(rgb_from_m: bool = False, product: str = "m") -> CcmRecord:
     return CcmRecord(
         state="OH",
         year=2023,
         county_fips="39145",
-        product="m",
+        product=product,
         filename="ortho_1-1_hm_s_oh145_2023_1.zip",
         size_bytes=100,
         updated=None,
@@ -80,18 +80,40 @@ def test_conversion_paths_are_isolated_under_src(output):
     assert paths.output == output
 
 
-def test_decode_uses_mrsid_image_and_lossless_intermediate(paths, run_calls):
+def test_decode_uses_mrsid_image_and_jpeg_intermediate(paths, run_calls):
     converter.decode_mrsid(record(), paths)
 
     assert [tool_of(command) for command in run_calls] == ["gdal_translate"]
     command = run_calls[0]
     assert image_of(command) == converter.DEFAULT_GDAL_IMAGE
     assert command[command.index("-of") + 1] == "GTiff"
-    assert "COMPRESS=DEFLATE" in command
-    assert "PREDICTOR=2" in command
+    assert "COMPRESS=JPEG" in command
+    assert "JPEG_QUALITY=75" in command
+    assert "PHOTOMETRIC=YCBCR" not in command
+    assert "PREDICTOR=2" not in command
     assert "-b" not in command
     assert paths.decoded.exists()
     assert not list(paths.decoded.parent.glob("*.part"))
+
+
+@pytest.mark.parametrize(
+    ("product", "rgb_from_m"),
+    [("n", False), ("c", False), ("m", True)],
+)
+def test_decode_uses_ycbcr_for_three_band_color_intermediates(
+    paths, run_calls, product, rgb_from_m
+):
+    converter.decode_mrsid(
+        record(product=product, rgb_from_m=rgb_from_m),
+        paths,
+        jpeg_quality=82,
+    )
+
+    command = run_calls[0]
+    assert "COMPRESS=JPEG" in command
+    assert "JPEG_QUALITY=82" in command
+    assert "PHOTOMETRIC=YCBCR" in command
+    assert "INTERLEAVE=PIXEL" in command
 
 
 def test_decode_selects_rgb_bands_for_natural_color_fallback(
@@ -114,12 +136,18 @@ def test_decode_selects_rgb_bands_for_natural_color_fallback(
         "2",
         "3",
     ]
+    assert "PHOTOMETRIC=YCBCR" in command
 
 
-def test_nearblack_sets_mask_and_jpeg_compression(paths, run_calls):
+def test_nearblack_sets_mask_and_ycbcr_jpeg_compression(paths, run_calls):
     paths.decoded.touch()
 
-    converter.mask_nearblack(paths, jpeg_quality=60, cachemax=512)
+    converter.mask_nearblack(
+        paths,
+        jpeg_quality=60,
+        cachemax=512,
+        ycbcr=True,
+    )
 
     assert [tool_of(command) for command in run_calls] == ["nearblack"]
     command = run_calls[0]
@@ -127,9 +155,21 @@ def test_nearblack_sets_mask_and_jpeg_compression(paths, run_calls):
     assert "-setmask" in command
     assert "COMPRESS=JPEG" in command
     assert "JPEG_QUALITY=60" in command
+    assert "PHOTOMETRIC=YCBCR" in command
+    assert "INTERLEAVE=PIXEL" in command
     assert command[command.index("GDAL_CACHEMAX") + 1] == "512"
     assert command[-1].endswith(paths.decoded.name)
     assert paths.masked.exists()
+
+
+def test_nearblack_omits_ycbcr_for_four_band_intermediate(paths, run_calls):
+    paths.decoded.touch()
+
+    converter.mask_nearblack(paths)
+
+    command = run_calls[0]
+    assert "COMPRESS=JPEG" in command
+    assert "PHOTOMETRIC=YCBCR" not in command
 
 
 def test_warp_creates_jpeg_cog_without_reprojection(paths, run_calls):
@@ -195,6 +235,16 @@ def test_convert_runs_three_stages_and_cleans_intermediates(output, paths, run_c
         for _stage, event, seconds in events
         if event == "completed"
     )
+
+
+def test_convert_uses_ycbcr_for_both_three_band_intermediates(
+    output, paths, run_calls
+):
+    converter.convert(record(product="n"), output)
+
+    translate, nearblack, _warp = run_calls
+    assert "PHOTOMETRIC=YCBCR" in translate
+    assert "PHOTOMETRIC=YCBCR" in nearblack
 
 
 def test_convert_keep_flags_preserve_sources(output, paths, run_calls):

@@ -188,7 +188,7 @@ def download(
         "--jpeg-quality",
         min=1,
         max=100,
-        help="JPEG quality for nearblack and final COG outputs",
+        help="JPEG quality for intermediate and final GeoTIFFs",
     ),
     t_srs: Optional[str] = typer.Option(
         None,
